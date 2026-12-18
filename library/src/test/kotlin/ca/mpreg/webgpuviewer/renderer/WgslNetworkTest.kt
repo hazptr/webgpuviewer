@@ -30,22 +30,70 @@ class WgslNetworkTest {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
 """
 
-    @Test
-    fun stats() {
-        val decl = "@group(0) @binding(2) var<uniform> s: ImageStats;\n"
-        val statsPass = pass.replace("@compute", decl + "@compute").replace("{}", "{ let m = s.minimum; }")
-        val stage = WgslNetwork.parse(statsPass).stages.single()
-        assertTrue(stage.readsStats)
-        assertEquals(WgslNetwork.Kind.Stats, stage.bindings.single { it.index == 2 }.kind)
-        assertTrue(!WgslNetwork.parse(pass).stages.single().readsStats)
-        // Declared but unread: the pipeline has no such binding, and nothing is measured.
-        val unread = WgslNetwork.parse(pass.replace("@compute", decl + "@compute")).stages.single()
-        assertTrue(!unread.readsStats)
-        assertTrue(unread.bindings.none { it.index == 2 })
+    private val reduce = """
+//!DESC count
+//!REDUCE
+//!BIND HOOKED
+//!STORE hist 1024
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> hist: array<atomic<u32>, 256>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { atomicAdd(&hist[0], u32(textureLoad(t, id.xy, 0).r)); }
+"""
 
-        fails("bound twice", pass.replace("@compute", decl + decl.replace("(2)", "(3)") + "@compute"))
-        fails("a storage ImageStats", pass.replace("@compute", decl.replace("uniform", "storage") + "@compute"))
-        fails("defined", pass.replace("@compute", "struct ImageStats { a: f32 }\n@compute"))
+    private val once = """
+//!DESC finish
+//!ONCE
+//!GROUPS 1 1
+//!STORE levels 16
+@group(0) @binding(0) var<storage, read> hist: array<u32, 256>;
+@group(0) @binding(1) var<storage, read_write> levels: vec4<f32>;
+@compute @workgroup_size(1)
+fn main() { levels = vec4<f32>(f32(hist[0])); }
+"""
+
+    private val apply = pass
+        .replace("@compute", "@group(0) @binding(2) var<uniform> levels: vec4<f32>;\n@compute")
+        .replace("{}", "{ let l = levels; }")
+
+    @Test
+    fun prepasses() {
+        val net = WgslNetwork.parse(reduce + once + apply)
+        assertEquals(listOf(WgslNetwork.Pass.Reduce, WgslNetwork.Pass.Once), net.prepasses.map { it.pass })
+        assertEquals(1, net.stages.size)
+        assertEquals(listOf("hist", "levels"), net.stores.map { it.name })
+        assertTrue(net.stores.single { it.name == "levels" }.uniform)
+        assertTrue(!net.stores.single { it.name == "hist" }.uniform)
+        assertTrue(net.stages.single().readsStores)
+        assertEquals(1, net.prepasses[1].groupsX)
+
+        fails("a pre-pass after an ordinary one", reduce + apply + once)
+        fails("an undeclared store", pass.replace("@compute", "@group(0) @binding(2) var<uniform> x: vec4<f32>;\n@compute"))
+        fails("an ordinary pass writing a store", reduce + once + apply.replace("var<uniform> levels", "var<storage, read_write> levels"))
+        fails("STORE on an ordinary pass", pass.replace("//!BIND HOOKED", "//!BIND HOOKED\n//!STORE x 16"))
+        fails("a store nothing writes", reduce + once.replace("levels = vec4<f32>(f32(hist[0]));", "") + apply)
+        fails("REDUCE binding a SAVE", reduce.replace("//!BIND HOOKED", "//!BIND OTHER") + once + apply)
+        failsWith(
+            "finish: a //!ONCE pass reads no texture",
+            reduce + once.replace("//!ONCE", "//!ONCE\n//!BIND HOOKED")
+                .replace("@compute", "@group(0) @binding(2) var t: texture_2d<f32>;\n@compute") + apply,
+        )
+        fails("GROUPS on REDUCE", reduce.replace("//!REDUCE", "//!REDUCE\n//!GROUPS 2 2") + once + apply)
+        fails("both kinds", reduce.replace("//!REDUCE", "//!REDUCE\n//!ONCE") + once + apply)
+        fails("STORE size", reduce.replace("hist 1024", "hist 1022") + once + apply)
+        failsWith(
+            "finish: //!STORE hist is declared twice",
+            reduce + once.replace("//!STORE levels 16", "//!STORE levels 16\n//!STORE hist 16") + apply,
+        )
+        failsWith(
+            "count: a //!REDUCE pass's 8x6 block must be powers of two",
+            reduce.replace("@workgroup_size(8, 8)", "@workgroup_size(8, 6)") + once + apply,
+        )
+        failsWith(
+            "levels: 16400 bytes, over a uniform's 16384",
+            reduce + once.replace("levels 16", "levels 16400") + apply,
+        )
+        fails("only pre-passes", reduce + once)
     }
 
     @Test
@@ -142,6 +190,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
         samplerFails("//!REACH -1\n$body")
         samplerFails("//!REACH 17\n$body")
         samplerFails("//!REACH two\n$body")
+    }
+
+    private fun failsWith(message: String, src: String) {
+        try {
+            WgslNetwork.parse(src)
+            fail("accepted: $message")
+        } catch (e: IllegalArgumentException) {
+            assertEquals(message, e.message)
+        }
     }
 
     private fun samplerFails(src: String) {

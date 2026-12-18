@@ -14,7 +14,9 @@ one at a time or as a continuous strip, and keeps them sharp at any zoom.
 - **HDR:** extended-sRGB pages on displays that can show them, gain maps, and PQ/HLG sources;
   tone mapped on displays that can't.
 - **Filters in WGSL:** image filters run once over each image; tile filters run per tile at the
-  zoom shown. Both take user parameters. See the [shader spec](docs/shader-spec.md).
+  zoom shown. Both take user parameters, and can run their own pre-passes over the whole image
+  first, such as its min, max and average, or a histogram for percentile levels.
+  See the [shader spec](docs/shader-spec.md) and [examples](docs/examples).
 - **Custom resampling:** the samplers that enlarge and shrink tiles can be replaced with your own
   WGSL, Catmull-Rom and box by default.
 - **Colour:** 3D LUTs over page pixels, and post-processing over the whole frame.

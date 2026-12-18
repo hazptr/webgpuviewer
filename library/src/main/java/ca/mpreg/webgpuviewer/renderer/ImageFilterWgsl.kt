@@ -1,6 +1,7 @@
 package ca.mpreg.webgpuviewer.renderer
 
 import android.util.Log
+import androidx.webgpu.BufferUsage
 import androidx.webgpu.ErrorFilter
 import androidx.webgpu.ErrorType
 import androidx.webgpu.FilterMode
@@ -8,6 +9,7 @@ import androidx.webgpu.GPUBindGroup
 import androidx.webgpu.GPUBindGroupDescriptor
 import androidx.webgpu.GPUBindGroupEntry
 import androidx.webgpu.GPUBuffer
+import androidx.webgpu.GPUBufferDescriptor
 import androidx.webgpu.GPUCommandEncoder
 import androidx.webgpu.GPUComputePassDescriptor
 import androidx.webgpu.GPUComputePipeline
@@ -176,7 +178,16 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             val encoder = device.createCommandEncoder()
             val side = TEST_SIDE.toFloat()
             val placement = FilterPlacement(0f, 0f, side, side, pageScale, 1f, side * pageScale, 0)
-            dispatch(encoder, textures, placement, null)
+            val stored = if (network.prepasses.isEmpty()) {
+                null
+            } else {
+                newResults().also { made ->
+                    owned.add { made.values.forEach { it.destroyAndRelease() } }
+                    val tile = BaseTile(input, 0, 0, TEST_SIDE, TEST_SIDE, TEST_SIDE, TEST_SIDE)
+                    runPrepasses(encoder, listOf(tile), made, values)
+                }
+            }
+            dispatch(encoder, textures, placement, null, stored)
             device.queue.submitAndRelease(encoder)
         } catch (e: IllegalArgumentException) {
             error = e.message
@@ -322,7 +333,157 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
 
     override val name: String get() = label
 
-    override fun readsStats(pageScale: Float) = info(pageScale).active.any { it.readsStats }
+    override fun inputsKey(images: List<Image>, pageScale: Float): Any? =
+        if (info(pageScale).active.any { it.readsStores }) resultsKey(images, values) else null
+
+    /**
+     * The pre-passes as text, with their stores: another filter with the same, in any file, shares
+     * their results - see [SharedResults].
+     */
+    private val prepassSignature: String = network.prepasses.joinToString("\n//!PASS\n") {
+        "${it.pass} ${it.groupsX} ${it.groupsY}\n${it.code}"
+    } + network.stores.joinToString("\n", "\n//!STORES\n") { "${it.name} ${it.bytes}" }
+
+    /**
+     * Each image by identity, content and whether it has tiles yet; then the params the pre-passes
+     * use, by name, as another file numbers its own; then the pre-passes.
+     */
+    private fun resultsKey(images: List<Image>, values: FloatArray): Any = Triple(
+        images.map { Triple(it, it.contentVersion, hasBaseTiles(it)) },
+        network.prepasses.flatMap { it.params }.distinct()
+            .map { network.params[it].name to values[it] }.sortedBy { it.first },
+        prepassSignature,
+    )
+
+    private val storeBytes = network.stores.associate { it.name to it.bytes.toLong() }
+
+    // Uniform as well whatever binds them: identical pre-passes share them, read as either.
+    private fun newResults(): Map<String, GPUBuffer> {
+        val made = LinkedHashMap<String, GPUBuffer>()
+        try {
+            for (store in network.stores) {
+                made[store.name] = device.createBuffer(
+                    GPUBufferDescriptor(
+                        label = "$label ${store.name}", size = store.bytes.toLong(),
+                        usage = BufferUsage.Storage or BufferUsage.CopySrc or BufferUsage.Uniform,
+                    )
+                )
+            }
+        } catch (e: Throwable) {
+            made.values.forEach { it.destroyAndRelease() }
+            throw e
+        }
+        return made
+    }
+
+    /**
+     * [images]' pre-pass results at [values], those its passes were built with, run in a
+     * submission of their own if not held, so the queue runs them before the dispatch that reads
+     * them. A GPU error fails the filter.
+     */
+    private fun resultsFor(images: List<Image>, values: FloatArray): Map<String, GPUBuffer> {
+        val key = resultsKey(images, values)
+        SharedResults[key]?.let { return it }
+        val device = device
+        val filters = intArrayOf(ErrorFilter.Internal, ErrorFilter.OutOfMemory, ErrorFilter.Validation)
+        filters.forEach { device.pushErrorScope(it) }
+        // Null if the build threw: the scopes still report.
+        var made: Map<String, GPUBuffer>? = null
+        try {
+            val buffers = newResults()
+            val encoder = device.createCommandEncoder()
+            try {
+                runPrepasses(encoder, images.flatMap { baseTiles(it).orEmpty() }, buffers, values)
+            } catch (e: Throwable) {
+                encoder.close()
+                buffers.values.forEach { it.destroyAndRelease() }
+                throw e
+            }
+            device.queue.submitAndRelease(encoder)
+            made = buffers
+        } finally {
+            repeat(filters.size) {
+                ErrorScopes.pop(device) { type ->
+                    // Not for another filter to read either.
+                    made?.let { SharedResults.remove(key, it) }
+                    fail(IllegalStateException("${ErrorType.toString(type)} in $label's pre-passes"))
+                }
+            }
+        }
+        SharedResults.put(key, made, images, network.stores.sumOf { it.bytes.toLong() })
+        return made
+    }
+
+    /**
+     * Encodes every pre-pass, in order: a `//!REDUCE` one over each of [tiles], a `//!ONCE` one
+     * once, all into [buffers], which start zeroed.
+     */
+    private fun runPrepasses(
+        encoder: GPUCommandEncoder,
+        tiles: List<BaseTile>,
+        buffers: Map<String, GPUBuffer>,
+        values: FloatArray,
+    ) {
+        val views = tiles.map { it.texture.createView() }
+        val pass = encoder.beginComputePass(GPUComputePassDescriptor(label = "$label pre-passes"))
+        try {
+            for (stage in network.prepasses) {
+                val pipeline = pipelineFor(stage, values)
+                pass.setPipeline(pipeline)
+                fun bind(view: GPUTextureView?) = pass.setTransientBindGroup(
+                    0, device.createBindGroup(
+                        GPUBindGroupDescriptor(
+                            layout = pipeline.groupLayout(), label = "$label ${stage.name}",
+                            entries = Array(stage.bindings.size) { j ->
+                                val binding = stage.bindings[j]
+                                when (binding.kind) {
+                                    WgslNetwork.Kind.Sampled -> GPUBindGroupEntry(binding.index, textureView = view!!)
+                                    WgslNetwork.Kind.Store ->
+                                        GPUBindGroupEntry(binding.index, buffer = buffers.getValue(binding.store!!))
+                                    WgslNetwork.Kind.Sampler ->
+                                        GPUBindGroupEntry(binding.index, sampler = linearSampler())
+                                    else -> error("${stage.name}: ${binding.kind} in a pre-pass")
+                                }
+                            },
+                        )
+                    )
+                )
+                if (stage.pass == WgslNetwork.Pass.Once) {
+                    if (stage.readsHook) pass.setImmediates(0, hook(0f, 0f, 0f, 0f, 0f))
+                    bind(null)
+                    pass.dispatchWorkgroups(stage.groupsX, stage.groupsY)
+                    continue
+                }
+                for ((i, tile) in tiles.withIndex()) {
+                    if (stage.readsHook) {
+                        pass.setImmediates(
+                            0, hook(
+                                tile.x.toFloat(), tile.y.toFloat(), tile.pageWidth.toFloat(),
+                                tile.pageHeight.toFloat(), tile.width.toFloat(),
+                            )
+                        )
+                    }
+                    bind(views[i])
+                    pass.dispatchWorkgroups(
+                        (tile.width + stage.blockX - 1) / stage.blockX,
+                        (tile.height + stage.blockY - 1) / stage.blockY,
+                    )
+                }
+            }
+        } finally {
+            pass.endAndRelease(*views.toTypedArray())
+        }
+    }
+
+    /** A pre-pass's HookInfo: at the image's scale, [outputSize] the tile's side, seed 0. */
+    private fun hook(x: Float, y: Float, width: Float, height: Float, outputSize: Float): ByteBuffer {
+        val bytes = hookBytes
+        bytes.clear()
+        bytes.putFloat(x).putFloat(y).putFloat(width).putFloat(height)
+        bytes.putFloat(1f).putFloat(1f).putFloat(outputSize).putInt(0)
+        bytes.flip()
+        return bytes
+    }
 
     override fun encode(
         encoder: GPUCommandEncoder,
@@ -332,7 +493,9 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         val t = textures ?: return
         if (failed) return
         try {
-            dispatch(encoder, t, placement, timestampWrites)
+            val stored = if (t.stores.isEmpty()) null else resultsFor(placement.images, t.values)
+            if (failed) return
+            dispatch(encoder, t, placement, timestampWrites, stored)
         } catch (e: Exception) {
             fail(e)
         }
@@ -346,10 +509,13 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         encoder: GPUCommandEncoder,
         t: Textures,
         placement: FilterPlacement,
-        timestampWrites: GPUPassTimestampWrites?
+        timestampWrites: GPUPassTimestampWrites?,
+        stored: Map<String, GPUBuffer>?,
     ) {
         // Outside the pass, as copies must be. The bind groups stay fixed; only the values change.
-        t.stats?.let { ImageStats.copy(encoder, placement.stats, it) }
+        for ((name, dst) in t.stores) {
+            encoder.copyBufferToBuffer(stored!!.getValue(name), 0, dst, 0, storeBytes.getValue(name))
+        }
         val bytes = hookBytes
         bytes.clear()
         bytes.putFloat(placement.originX).putFloat(placement.originY)
@@ -440,7 +606,9 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             GPUShaderModuleDescriptor(
                 label = stage.name,
                 // After, so the device's line numbers stay the file's.
-                shaderSourceWGSL = GPUShaderSourceWGSL(stage.code + HOOK_INFO + WgslNetwork.STATS_STRUCT)
+                shaderSourceWGSL = GPUShaderSourceWGSL(
+                    stage.code + HOOK_INFO + WgslNetwork.ORDERED_FLOAT
+                )
             )
         )
         // The pipeline keeps its own reference to the module.
@@ -575,8 +743,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         /** What the last pass to replace `HOOKED` writes. */
         val output: FilterOutput
 
-        /** Bound as `ImageStats`; null if no pass reads it. */
-        val stats: GPUBuffer?
+        /** What its passes bind of the stores, by name, filled by copying before each dispatch. */
+        val stores: Map<String, GPUBuffer>
 
         init {
             memoryError(plan)?.let { throw IllegalArgumentException(it) }
@@ -595,10 +763,15 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                 FilterOutput(texture, view)
             }
 
-            stats = if (plan.steps.any { it.stage.readsStats }) {
-                ImageStats.target(label).also { buffer -> owned.add { buffer.destroyAndRelease() } }
-            } else {
-                null
+            val read = plan.steps.flatMap { it.stage.bindings }.mapNotNull { it.store }.toSet()
+            stores = network.stores.filter { it.name in read }.associate { store ->
+                store.name to device.createBuffer(
+                    GPUBufferDescriptor(
+                        label = "$label ${store.name}", size = store.bytes.toLong(),
+                        usage = BufferUsage.Storage or BufferUsage.CopyDst or
+                                (if (store.uniform) BufferUsage.Uniform else 0),
+                    )
+                ).also { buffer -> owned.add { buffer.destroyAndRelease() } }
             }
 
             fun view(ref: WgslNetwork.Ref): GPUTextureView =
@@ -625,7 +798,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                             sampler = linear
                         )
 
-                        WgslNetwork.Kind.Stats -> GPUBindGroupEntry(binding.index, buffer = stats!!)
+                        WgslNetwork.Kind.Store ->
+                            GPUBindGroupEntry(binding.index, buffer = stores.getValue(binding.store!!))
                     }
                 }
                 val group = device.createBindGroup(
@@ -665,6 +839,73 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         private val TEST_SCALES = floatArrayOf(1f, 2f, 0.5f)
 
         private const val TEST_SIDE = 16
+
+        /** Pre-pass results held, across every filter: a long strip shows a dozen pages. */
+        private const val MAX_SHARED_RESULTS = 32
+        private const val MAX_SHARED_BYTES = 16L shl 20
+
+        /**
+         * Pre-pass results by [resultsKey], shared by every filter, so two whose pre-passes match
+         * run them once per image. Render thread only.
+         *
+         * Dropped, not destroyed, when evicted: a copy from them may be recorded, not yet
+         * submitted, and Dawn frees them once nothing uses them.
+         */
+        private object SharedResults {
+            private class Entry(val buffers: Map<String, GPUBuffer>, val images: List<Image>, val bytes: Long)
+
+            private var builtOn: GPUDevice? = null
+
+            // Least recently used first.
+            private val entries = LinkedHashMap<Any, Entry>(16, 0.75f, true)
+            private var bytes = 0L
+
+            // A lost device's objects crash when called into: forgotten, not closed.
+            private fun forgetReplacedDevice() {
+                val device = WebGpuRenderer.device
+                if (builtOn != null && builtOn !== device) {
+                    entries.clear()
+                    bytes = 0
+                }
+                builtOn = device
+            }
+
+            operator fun get(key: Any): Map<String, GPUBuffer>? {
+                forgetReplacedDevice()
+                return entries[key]?.buffers
+            }
+
+            fun put(key: Any, buffers: Map<String, GPUBuffer>, images: List<Image>, size: Long) {
+                forgetReplacedDevice()
+                entries.remove(key)?.let { drop(it) }
+                val added = Entry(buffers, images, size)
+                entries[key] = added
+                bytes += size
+                // A cleaned-up image's are no use to anyone; then the least recently used. Never
+                // the one just added: the caller copies from it next.
+                entries.values.removeAll { entry ->
+                    (entry !== added && entry.images.any { it.mipmaps.isEmpty() }).also { if (it) drop(entry) }
+                }
+                val order = entries.iterator()
+                while ((entries.size > MAX_SHARED_RESULTS || bytes > MAX_SHARED_BYTES) && order.hasNext()) {
+                    val eldest = order.next()
+                    if (eldest.key == key) continue
+                    order.remove()
+                    drop(eldest.value)
+                }
+            }
+
+            fun remove(key: Any, buffers: Map<String, GPUBuffer>) {
+                val entry = entries[key]?.takeIf { it.buffers === buffers } ?: return
+                entries.remove(key)
+                drop(entry)
+            }
+
+            private fun drop(entry: Entry) {
+                bytes -= entry.bytes
+                entry.buffers.values.forEach { it.close() }
+            }
+        }
 
         /** Field order is [dispatch]'s write order. */
         private const val HOOK_INFO = """

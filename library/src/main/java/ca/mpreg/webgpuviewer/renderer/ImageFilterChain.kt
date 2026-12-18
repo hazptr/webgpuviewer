@@ -741,7 +741,6 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         geometry: BlockGeometry,
     ) {
         val base = image.mipmaps[0]
-        val stats = if (running.any { it.readsStats(BASE_SCALE) }) ImageStats.of(image) else null
         var placement = FilterPlacement(
             (column * geometry.blockSize - geometry.halo).toFloat(),
             (row * geometry.blockSize - geometry.halo).toFloat(),
@@ -751,7 +750,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             1f,
             (geometry.k * geometry.blockSize).toFloat(),
             0,
-            stats?.values,
+            listOf(image),
         )
         for (f in running) {
             f.encode(encoder, placement)

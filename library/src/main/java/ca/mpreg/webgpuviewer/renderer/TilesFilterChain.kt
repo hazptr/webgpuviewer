@@ -122,7 +122,9 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
 
     fun runsAt(pageScale: Float) = running(pageScale).isNotEmpty()
 
-    fun readsStats(pageScale: Float) = running(pageScale).any { it.readsStats(pageScale) }
+    /** See [ImageFilter.inputsKey]; null if no running filter depends on more than its tile. */
+    fun inputsKey(pageScale: Float, images: List<Image>): Any? =
+        running(pageScale).map { it.inputsKey(images, pageScale) }.takeIf { keys -> keys.any { it != null } }
 
     fun names(pageScale: Float) = running(pageScale).map { it.name }
 

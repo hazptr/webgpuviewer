@@ -11,17 +11,38 @@ import kotlin.math.floor
  * built, not as a GPU error on the first block.
  */
 internal class WgslNetwork(
+    /** The passes run per block or tile; [prepasses] run before them. */
     val stages: List<Stage>,
     /** Input pixels of page around an output pixel it reads, for passes without `//!HALO`. */
     private val fileHalo: SzExpr?,
     val params: List<ImageFilterWgsl.Param>,
+    /** `//!REDUCE` and `//!ONCE` passes, in file order: once per image or page, before [stages]. */
+    val prepasses: List<Stage> = emptyList(),
+    /** What [prepasses] `//!STORE`, for later passes to read by name. */
+    val stores: List<Store> = emptyList(),
 ) {
 
-    enum class Kind { Sampled, Storage, Sampler, Stats }
+    enum class Kind { Sampled, Storage, Sampler, Store }
+
+    /** [Stage.pass]: per block or tile, over each tile of the image, or once. */
+    enum class Pass { Image, Reduce, Once }
 
     class SamplerHeader(val params: List<ImageFilterWgsl.Param>, val reach: Int)
 
-    class Binding(val index: Int, val kind: Kind)
+    /**
+     * [store]: the [Store] a [Kind.Store] binding is, [writable] if bound `read_write`, [uniform]
+     * if bound `var<uniform>`.
+     */
+    class Binding(
+        val index: Int,
+        val kind: Kind,
+        val store: String? = null,
+        val writable: Boolean = false,
+        val uniform: Boolean = false,
+    )
+
+    /** A buffer of [bytes], zeroed before the first pre-pass; [uniform] if any pass binds it so. */
+    class Store(val name: String, val bytes: Int, val uniform: Boolean)
 
     /** One pass: an mpv user shader header and its WGSL. */
     class Stage(
@@ -43,8 +64,12 @@ internal class WgslNetwork(
         val params: List<Int>,
         /** Whether it declares a `var<immediate>`, which can only be a `HookInfo`. */
         val readsHook: Boolean,
+        val pass: Pass = Pass.Image,
+        /** A [Pass.Once] pass's workgroups. */
+        val groupsX: Int = 1,
+        val groupsY: Int = 1,
     ) {
-        val readsStats: Boolean get() = bindings.any { it.kind == Kind.Stats }
+        val readsStores: Boolean get() = bindings.any { it.kind == Kind.Store }
     }
 
     /** A texture as a pass sees it. The tile itself has no [format]. */
@@ -167,8 +192,10 @@ internal class WgslNetwork(
         return Plan(input, steps, slots, result)
     }
 
-    /** [format] and [access]: the type's template arguments, else empty. */
-    /** [used] false: declared but never read, so the pipeline's layout has no such binding. */
+    /**
+     * [format] and [access]: the type's template arguments, else empty. [used] false: declared but
+     * never read, so the pipeline's layout has no such binding.
+     */
     private class Found(
         val binding: Binding,
         val format: String,
@@ -187,6 +214,9 @@ internal class WgslNetwork(
         var components: Int? = null
         var compute: List<Int>? = null
         var halo: String? = null
+        var pass = Pass.Image
+        val stores = ArrayList<Pair<String, Int>>()
+        var groups: List<Int>? = null
         val code = StringBuilder()
 
         /** Set by any non-blank body line; the next directive then starts another pass. */
@@ -221,18 +251,28 @@ internal class WgslNetwork(
         private const val MAX_PASSES = 64
 
         /**
-         * The image's min, max and average, which a pass reads by declaring
-         * `@group(0) @binding(n) var<uniform> name: ImageStats;` - see [ImageStats]. Added to every
-         * pass; field order is [ImageStats]'s buffer's.
+         * For atomic min and max of floats: `float_to_ordered` maps every finite f32 to a u32 of
+         * the same order, `ordered_to_float` back. Added to every pass.
          */
-        const val STATS_STRUCT = """
+        const val ORDERED_FLOAT = """
 
-struct ImageStats {
-    minimum: vec4<f32>,
-    maximum: vec4<f32>,
-    average: vec4<f32>,
+fn float_to_ordered(f: f32) -> u32 {
+    let u = bitcast<u32>(f);
+    return select(u | 0x80000000u, ~u, (u & 0x80000000u) != 0u);
+}
+
+fn ordered_to_float(u: u32) -> f32 {
+    return bitcast<f32>(select(~u, u & 0x7fffffffu, (u & 0x80000000u) != 0u));
 }
 """
+
+        /**
+         * Compatibility mode's maxUniformBufferBindingSize and maxStorageBuffersPerShaderStage, the
+         * lowest a device has; the store total bounds a bad file, as every block copies them.
+         */
+        private const val MAX_UNIFORM_BYTES = 16384
+        private const val MAX_STORAGE_BUFFERS = 4
+        private const val MAX_STORE_BYTES = 1 shl 20
 
         /** Texels past its footprint a [Sampler] reads without `//!REACH`: Catmull-Rom's. */
         const val DEFAULT_REACH = 2
@@ -275,10 +315,11 @@ struct ImageStats {
         private val COMMENT = Regex("""//[^\r\n]*|/\*[\s\S]*?\*/""")
         private val IMMEDIATE = Regex("""\bvar\s*<\s*immediate\s*>\s*\w+\s*:\s*(\w+)""")
         private val HOOK_STRUCT = Regex("""\bstruct\s+HookInfo\b""")
-        private val STATS_BINDING = Regex(
-            """@group\(0\)\s*@binding\((\d+)\)\s*var\s*<\s*uniform\s*>\s*(\w+)\s*:\s*ImageStats\b"""
+        /** Index, address space, access, name and the type's first word of a buffer binding. */
+        private val BUFFER_BINDING = Regex(
+            """@group\(0\)\s*@binding\((\d+)\)\s*var\s*<\s*(uniform|storage)\s*(?:,\s*(read_write|read)\s*)?>""" +
+                """\s*(\w+)\s*:\s*(\w+)"""
         )
-        private val STATS_DEFINED = Regex("""\bstruct\s+ImageStats\b""")
 
         private val FORMATS = mapOf(
             "rgba16float" to TextureFormat.RGBA16Float,
@@ -296,7 +337,11 @@ struct ImageStats {
                 "HEIGHT",
                 "WHEN",
                 "COMPONENTS",
-                "COMPUTE"
+                "COMPUTE",
+                "REDUCE",
+                "ONCE",
+                "STORE",
+                "GROUPS",
             )
 
         private fun toIntOrNull(text: String): Int? =
@@ -467,6 +512,32 @@ struct ImageStats {
                         }
                         draft.compute = numbers.map { it!! }
                     }
+
+                    "REDUCE", "ONCE" -> {
+                        require(value.isEmpty()) { "//!$key takes nothing" }
+                        require(draft.pass == Pass.Image) { "a pass is one of //!REDUCE or //!ONCE" }
+                        draft.pass = if (key == "REDUCE") Pass.Reduce else Pass.Once
+                    }
+
+                    "STORE" -> {
+                        val fields = value.split(Regex("""\s+"""))
+                        val bytes = fields.getOrNull(1)?.let(::toIntOrNull)
+                        require(fields.size == 2 && NAME.matches(fields[0]) && bytes != null) {
+                            "STORE $value: a name, then its size in bytes"
+                        }
+                        require(bytes in 4..MAX_STORE_BYTES && bytes % 4 == 0) {
+                            "STORE ${fields[0]}: $bytes bytes, not a multiple of 4 from 4 to $MAX_STORE_BYTES"
+                        }
+                        draft.stores.add(fields[0] to bytes)
+                    }
+
+                    "GROUPS" -> {
+                        val numbers = value.split(Regex("""\s+""")).map { toIntOrNull(it) }
+                        require(numbers.size == 2 && numbers.all { it != null && it in 1..65535 }) {
+                            "GROUPS $value: workgroups across and down, 1 to 65535"
+                        }
+                        draft.groups = numbers.map { it!! }
+                    }
                 }
             }
             require(drafts.isNotEmpty()) { "no pass" }
@@ -481,7 +552,10 @@ struct ImageStats {
             fun halo(text: String) = SzExpr.parse(text) { it in paramDrafts }
 
             val saved = HashSet<String>()
-            val stages = drafts.mapIndexed { i, d ->
+            val stores = LinkedHashMap<String, Int>()
+            val uniformStores = HashSet<String>()
+            var ordinarySeen = false
+            val built = drafts.mapIndexed { i, d ->
                 val name = d.desc ?: "pass$i"
                 val code = d.code.toString()
                 require(d.hooks.all { it in HOOKS }) { "$name: //!HOOK must be MAIN or RGB" }
@@ -495,16 +569,18 @@ struct ImageStats {
                         Binding(toIntOrNull(m.groupValues[1]) ?: bad("$name: binding index"), kind),
                         m.groupValues[3], m.groupValues[4]
                     )
-                }.toList() + STATS_BINDING.findAll(code).map { m ->
-                    val reads = Regex("""\b${m.groupValues[2]}\b""").findAll(COMMENT.replace(code, "")).count()
-                    Found(
-                        Binding(toIntOrNull(m.groupValues[1]) ?: bad("$name: binding index"), Kind.Stats),
-                        "", "", used = reads > 1,
-                    )
+                }.toList() + BUFFER_BINDING.findAll(code).map { m ->
+                    val index = toIntOrNull(m.groupValues[1]) ?: bad("$name: binding index")
+                    val uniform = m.groupValues[2] == "uniform"
+                    val variable = m.groupValues[4]
+                    val reads = Regex("""\b$variable\b""").findAll(COMMENT.replace(code, "")).count()
+                    val store = variable.takeIf { it in stores || d.stores.any { (own, _) -> own == it } }
+                        ?: bad("$name: $variable is not an earlier or own //!STORE")
+                    if (uniform) uniformStores.add(store)
+                    val writable = m.groupValues[3] == "read_write"
+                    val binding = Binding(index, Kind.Store, store, writable = writable, uniform = uniform)
+                    Found(binding, "", "", used = reads > 1)
                 }.toList()
-                require(found.count { it.binding.kind == Kind.Stats } <= 1) {
-                    "$name: ImageStats is bound once"
-                }
                 // Only group 0 is bound; any other would be missing at draw time.
                 require(GROUP.findAll(code).count() == found.size) {
                     "$name: every binding must be `@group(0) @binding(n) var name: type;`"
@@ -512,21 +588,69 @@ struct ImageStats {
                 require(found.map { it.binding.index }.toSet().size == found.size) {
                     "$name: two bindings share an index"
                 }
+                val storageBuffers = found.count { it.binding.kind == Kind.Store && !it.binding.uniform }
+                require(storageBuffers <= MAX_STORAGE_BUFFERS) {
+                    "$name: more than $MAX_STORAGE_BUFFERS var<storage> stores, the most a device may bind"
+                }
                 require(found.none { it.binding.kind == Kind.Sampled && it.format != "f32" }) {
                     "$name: texture_2d bindings must be texture_2d<f32>"
                 }
                 require(COMPUTE.containsMatchIn(code)) { "$name: no @compute fn main" }
-                val storage = found.filter { it.binding.kind == Kind.Storage }
-                require(storage.size == 1) { "$name: needs exactly one texture_storage_2d" }
-                require(storage[0].access == "write") { "$name: the texture_storage_2d must be write-only" }
                 require(found.count { it.binding.kind == Kind.Sampled } == d.binds.size) {
                     "$name: //!BIND count differs from its texture_2d bindings"
+                }
+                val pre = d.pass != Pass.Image
+                if (pre) {
+                    require(!ordinarySeen) { "$name: //!REDUCE and //!ONCE passes come before the others" }
+                    val kind = "//!${d.pass.name.uppercase()}"
+                    val sized = d.width != null || d.height != null
+                    require(d.save == null && !sized && d.`when` == null && d.halo == null) {
+                        "$name: a $kind pass has no //!SAVE, //!WIDTH, //!HEIGHT, //!WHEN or //!HALO"
+                    }
+                    require(found.none { it.binding.kind == Kind.Storage }) {
+                        "$name: a //!${d.pass.name.uppercase()} pass writes only what it //!STOREs"
+                    }
+                    if (d.pass == Pass.Reduce) {
+                        require(d.binds.all { it == "HOOKED" } && d.binds.size <= 1) {
+                            "$name: a //!REDUCE pass //!BINDs only HOOKED, a tile of the image"
+                        }
+                    } else {
+                        require(d.binds.isEmpty()) { "$name: a //!ONCE pass reads no texture" }
+                    }
+                    require(d.groups == null || d.pass == Pass.Once) { "$name: //!GROUPS is for a //!ONCE pass" }
+                    require(d.stores.map { it.first }.toSet().size == d.stores.size) {
+                        "$name: a //!STORE is declared twice"
+                    }
+                    for ((store, _) in d.stores) {
+                        require(store !in stores && store != "HOOKED" && store != "OUTPUT") {
+                            "$name: //!STORE $store is declared twice"
+                        }
+                        require(found.any { it.used && it.binding.store == store && it.binding.writable }) {
+                            "$name: //!STORE $store needs a var<storage, read_write> $store the pass uses"
+                        }
+                    }
+                } else {
+                    ordinarySeen = true
+                    require(d.stores.isEmpty() && d.groups == null) {
+                        "$name: //!STORE and //!GROUPS are for //!REDUCE and //!ONCE passes"
+                    }
+                    require(found.none { it.binding.writable }) {
+                        "$name: a store is read here as var<uniform> or var<storage, read>"
+                    }
+                }
+                val storage = found.filter { it.binding.kind == Kind.Storage }
+                if (!pre) {
+                    require(storage.size == 1) { "$name: needs exactly one texture_storage_2d" }
+                    require(storage[0].access == "write") { "$name: the texture_storage_2d must be write-only" }
                 }
                 for (b in d.binds) require(b == "HOOKED" || b in saved) {
                     "$name: //!BIND $b is not HOOKED or an earlier //!SAVE"
                 }
-                val format =
+                val format = if (pre) {
+                    0
+                } else {
                     FORMATS[storage[0].format] ?: bad("$name: storage format ${storage[0].format}")
+                }
 
                 val workgroup = WORKGROUP.find(code) ?: bad("$name: no @workgroup_size")
                 val wx = toIntOrNull(workgroup.groupValues[1]) ?: 0
@@ -536,6 +660,11 @@ struct ImageStats {
                 // //!COMPUTE's threads are ignored: @workgroup_size sets them.
                 val blockX = d.compute?.get(0) ?: wx
                 val blockY = d.compute?.get(1) ?: wy
+                // Tiles are powers of two: so it divides an interior one, whose edge page_size can't
+                // stop a read past.
+                require(d.pass != Pass.Reduce || (powerOfTwo(blockX) && powerOfTwo(blockY))) {
+                    "$name: a //!REDUCE pass's ${blockX}x$blockY block must be powers of two"
+                }
 
                 val sizes = { variable: String ->
                     val texture = variable.substringBefore('.')
@@ -553,9 +682,6 @@ struct ImageStats {
                 require(!HOOK_STRUCT.containsMatchIn(uncommented)) {
                     "$name: HookInfo is added to every pass; don't define it"
                 }
-                require(!STATS_DEFINED.containsMatchIn(uncommented)) {
-                    "$name: ImageStats is added to every pass; don't define it"
-                }
                 val stage = Stage(
                     name, code, d.binds, save,
                     SzExpr.parse(d.width ?: "HOOKED.w", sizes),
@@ -564,16 +690,27 @@ struct ImageStats {
                     d.halo?.let(::halo),
                     found.filter { it.used }.map { it.binding }.sortedBy { it.index },
                     format, blockX, blockY, declared[i], immediates.isNotEmpty(),
+                    d.pass, d.groups?.get(0) ?: 1, d.groups?.get(1) ?: 1,
                 )
                 if (save != null) saved.add(save)
+                for ((store, bytes) in d.stores) stores[store] = bytes
                 stage
             }
+            for (store in uniformStores) require(stores.getValue(store) <= MAX_UNIFORM_BYTES) {
+                "$store: ${stores.getValue(store)} bytes, over a uniform's $MAX_UNIFORM_BYTES"
+            }
+            require(stores.values.sum() <= MAX_STORE_BYTES) { "more than $MAX_STORE_BYTES bytes //!STOREd" }
+            val (prepasses, stages) = built.partition { it.pass != Pass.Image }
+            require(stages.isNotEmpty()) { "no pass runs per tile" }
             require(stages.any { it.save == null }) { "no pass is without //!SAVE, so nothing replaces HOOKED" }
-            return WgslNetwork(stages, fileHalo?.let(::halo), params).also {
+            val storeList = stores.map { (name, bytes) -> Store(name, bytes, name in uniformStores) }
+            return WgslNetwork(stages, fileHalo?.let(::halo), params, prepasses, storeList).also {
                 // Catches a constant out of range; others are checked as values change.
                 it.halo(stages, it.defaults())
             }
         }
+
+        private fun powerOfTwo(n: Int) = n > 0 && n and (n - 1) == 0
 
         private fun bad(message: String): Nothing = throw IllegalArgumentException(message)
     }
