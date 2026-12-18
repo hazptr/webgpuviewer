@@ -1,5 +1,6 @@
 package ca.mpreg.webgpuviewer.renderer
 
+import androidx.webgpu.GPUBuffer
 import androidx.webgpu.GPUCommandEncoder
 import androidx.webgpu.GPUPassTimestampWrites
 import androidx.webgpu.GPUTexture
@@ -15,6 +16,9 @@ class FilterOutput(val texture: GPUTexture, val view: GPUTextureView)
  * [ca.mpreg.webgpuviewer.viewer.ImagePage.ImageSingle.filterSeed].
  *
  * An [ImageFilterChain]'s page is the image, at scale 1, with seed 0: its level serves every page.
+ *
+ * [stats] is the page's [ImageStats] buffer, for a filter that [ImageFilter.readsStats]; null for
+ * none to measure, or when none asked.
  */
 class FilterPlacement(
     val originX: Float,
@@ -25,10 +29,12 @@ class FilterPlacement(
     val inputScale: Float,
     val outputSize: Float,
     val seed: Int,
+    val stats: GPUBuffer? = null,
 ) {
     /** For the next filter, whose input is [k] times this one's. */
     fun scaled(k: Float) = if (k == 1f) this else FilterPlacement(
-        originX * k, originY * k, width * k, height * k, pageScale, inputScale * k, outputSize, seed
+        originX * k, originY * k, width * k, height * k, pageScale, inputScale * k, outputSize, seed,
+        stats,
     )
 }
 
@@ -57,6 +63,9 @@ abstract class ImageFilter {
     var onUpdate: (() -> Unit)? = null
 
     open fun applies(pageScale: Float): Boolean = true
+
+    /** True if [encode] reads [FilterPlacement.stats] at [pageScale]: only then is the page measured. */
+    open fun readsStats(pageScale: Float): Boolean = false
 
     /** Output pixels per input pixel, at [pageScale]. */
     abstract fun scale(pageScale: Float): Float

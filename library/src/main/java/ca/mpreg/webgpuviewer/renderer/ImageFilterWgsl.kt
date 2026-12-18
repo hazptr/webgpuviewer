@@ -7,6 +7,7 @@ import androidx.webgpu.FilterMode
 import androidx.webgpu.GPUBindGroup
 import androidx.webgpu.GPUBindGroupDescriptor
 import androidx.webgpu.GPUBindGroupEntry
+import androidx.webgpu.GPUBuffer
 import androidx.webgpu.GPUCommandEncoder
 import androidx.webgpu.GPUComputePassDescriptor
 import androidx.webgpu.GPUComputePipeline
@@ -321,6 +322,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
 
     override val name: String get() = label
 
+    override fun readsStats(pageScale: Float) = info(pageScale).active.any { it.readsStats }
+
     override fun encode(
         encoder: GPUCommandEncoder,
         placement: FilterPlacement,
@@ -345,6 +348,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         placement: FilterPlacement,
         timestampWrites: GPUPassTimestampWrites?
     ) {
+        // Outside the pass, as copies must be. The bind groups stay fixed; only the values change.
+        t.stats?.let { ImageStats.copy(encoder, placement.stats, it) }
         val bytes = hookBytes
         bytes.clear()
         bytes.putFloat(placement.originX).putFloat(placement.originY)
@@ -435,7 +440,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             GPUShaderModuleDescriptor(
                 label = stage.name,
                 // After, so the device's line numbers stay the file's.
-                shaderSourceWGSL = GPUShaderSourceWGSL(stage.code + HOOK_INFO)
+                shaderSourceWGSL = GPUShaderSourceWGSL(stage.code + HOOK_INFO + WgslNetwork.STATS_STRUCT)
             )
         )
         // The pipeline keeps its own reference to the module.
@@ -570,6 +575,9 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         /** What the last pass to replace `HOOKED` writes. */
         val output: FilterOutput
 
+        /** Bound as `ImageStats`; null if no pass reads it. */
+        val stats: GPUBuffer?
+
         init {
             memoryError(plan)?.let { throw IllegalArgumentException(it) }
 
@@ -585,6 +593,12 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                 owned.add { texture.destroyAndRelease() }
                 val view = texture.createView().also { view -> owned.add { view.close() } }
                 FilterOutput(texture, view)
+            }
+
+            stats = if (plan.steps.any { it.stage.readsStats }) {
+                ImageStats.target(label).also { buffer -> owned.add { buffer.destroyAndRelease() } }
+            } else {
+                null
             }
 
             fun view(ref: WgslNetwork.Ref): GPUTextureView =
@@ -610,6 +624,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                             binding.index,
                             sampler = linear
                         )
+
+                        WgslNetwork.Kind.Stats -> GPUBindGroupEntry(binding.index, buffer = stats!!)
                     }
                 }
                 val group = device.createBindGroup(

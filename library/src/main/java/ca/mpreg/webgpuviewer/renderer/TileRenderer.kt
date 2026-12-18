@@ -95,6 +95,9 @@ import kotlin.math.round
 import kotlin.math.sqrt
 import kotlin.time.Duration.Companion.milliseconds
 
+/** Never [versionOf] a page: tiles cut with stats since changed - see [TileRenderer.pageStats]. */
+private const val STATS_CHANGED = Long.MIN_VALUE
+
 /**
  * What a tile's content depends on besides placement: [ImagePage.ImageSingle.contentVersion] and
  * [ImagePage.ImageSingle.filterSeed].
@@ -631,6 +634,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     }
 
     private var frame = 0L
+    private var statsFailures = ImageStats.failures
     private var workerActive = false
 
     // Tiles are an optimisation over drawing pages directly: a failure in the worker is logged, never
@@ -1325,7 +1329,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val destroyed get() = page.destroyed
 
+        /** A spread's combined, owned here - see [pageStats]. */
+        var stats: ImageStats? = null
+
+        // The stats and version tiles were cut with, once asked for - see [pageStats].
+        var statsKey: Any? = null
+        var statsVersion = 0L
+        var statsCut = false
+
         fun destroyAll(atlas: TileAtlas?) {
+            stats?.destroy()
+            stats = null
+            statsKey = null
+            statsCut = false
             tiles.values.forEach { atlas?.release(tileSize, it.atlasOrigin) }
             tiles.clear()
             stale?.destroy(atlas)
@@ -1460,6 +1476,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         frame++
         recording = true
         ErrorScopes.pump()
+        // Blocks and tiles may hold what failed.
+        if (statsFailures != ImageStats.failures) {
+            statsFailures = ImageStats.failures
+            replaceSampler()
+        }
         imageChain.prune()
 
         val drawnLut = imageLut.applied
@@ -2004,7 +2025,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
             // rides the same path: this is the one moment a grid can be re-cut for free.
-            if (st.contentVersion == version) retireTiles(st) else releaseTiles(st)
+            // New stats leave the old tiles right to show meanwhile; new content doesn't.
+            if (st.contentVersion == version || st.contentVersion == STATS_CHANGED) {
+                retireTiles(st)
+            } else {
+                releaseTiles(st)
+            }
             st.pending.clear()
             st.scale = pageScale
             st.tileSize = preferredTileSize
@@ -2680,10 +2706,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     } finally {
                         pass.endAndRelease()
                     }
+                    val stats = if (tiles.readsStats(st.scale)) pageStats(st) else null
                     tiles.encode(
                         encoder,
                         st.scale,
-                        filterPlacement(st, sourceScale, originX - halo, originY - halo),
+                        filterPlacement(st, sourceScale, originX - halo, originY - halo, stats),
                         if (run != null && mode.detailed) timestamps?.querySet else null
                     )
                 } else {
@@ -3349,7 +3376,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * pixel; [x]/[y] is the input's first pixel from the grid's anchor.
      */
     private fun filterPlacement(
-        st: PageTiles, sourceScale: Float, x: Float, y: Float
+        st: PageTiles, sourceScale: Float, x: Float, y: Float, stats: GPUBuffer? = null,
     ): FilterPlacement {
         val (left, right) = pageHorizontalExtent(st.page, st.scale)
         val height = st.scale * st.page.height
@@ -3363,7 +3390,36 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             st.scale / sourceScale,
             st.tileSize.toFloat(),
             st.page.filterSeed,
+            stats,
         )
+    }
+
+    /** One image's own, or a spread's together. */
+    private fun pageStats(st: PageTiles): GPUBuffer? {
+        val images = ArrayList<Image>(2)
+        st.page.forEachImage { image, _, _ -> images.add(image) }
+        val stats = if (images.size <= 1) {
+            st.stats?.destroy()
+            st.stats = null
+            images.firstOrNull()?.let { ImageStats.of(it) }
+        } else {
+            ImageStats.combine(images, st.stats).also {
+                if (it !== st.stats) {
+                    st.stats?.destroy()
+                    st.stats = it
+                }
+            }
+        }
+        // Tiles cut with other stats, such as one side's alone: re-cut them.
+        val key = stats?.key
+        val version = st.contentVersion
+        if (st.statsCut && st.statsVersion == version && st.statsKey != key) {
+            st.contentVersion = STATS_CHANGED
+        }
+        st.statsKey = key
+        st.statsVersion = version
+        st.statsCut = true
+        return stats?.values
     }
 
     /** What the budgeted tiles come to - the area every tile size is held to, whatever its own. */

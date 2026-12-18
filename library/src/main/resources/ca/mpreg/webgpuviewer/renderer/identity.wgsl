@@ -60,6 +60,15 @@
 // scales them itself. As an image filter, the page is the image, page_scale is 1, output_size is
 // the block as kept in the image's level, and page_seed is 0, as that serves every page.
 //
+// Also not in mpv: a pass declaring `@group(0) @binding(n) var<uniform> name: ImageStats;` reads
+// the image's statistics, per channel: `minimum`, `maximum` and `average`, each a vec4<f32>. The
+// struct is added to every pass, so none may define its own, and a pass binds it at most once. Of
+// the image as decoded, before any filter, in stored values (sRGB-encoded; extended sRGB in an HDR
+// image), unweighted by alpha, NaN and infinities left out. An image filter gets its image's, a
+// tile filter its page's: a spread's two images together; every pass of every filter the same,
+// whatever ran before it. Measured only when a pass that runs declares and reads it; 0, 1 and 0.5
+// where there is nothing to measure, or if measuring fails.
+//
 // A network has no resolve of its own: the tile chain resizes its output.
 //
 // A `sampler` binding gets a linear clamp sampler. Textures are reused once their last reader

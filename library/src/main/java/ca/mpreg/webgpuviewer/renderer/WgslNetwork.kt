@@ -17,7 +17,7 @@ internal class WgslNetwork(
     val params: List<ImageFilterWgsl.Param>,
 ) {
 
-    enum class Kind { Sampled, Storage, Sampler }
+    enum class Kind { Sampled, Storage, Sampler, Stats }
 
     class SamplerHeader(val params: List<ImageFilterWgsl.Param>, val reach: Int)
 
@@ -43,7 +43,9 @@ internal class WgslNetwork(
         val params: List<Int>,
         /** Whether it declares a `var<immediate>`, which can only be a `HookInfo`. */
         val readsHook: Boolean,
-    )
+    ) {
+        val readsStats: Boolean get() = bindings.any { it.kind == Kind.Stats }
+    }
 
     /** A texture as a pass sees it. The tile itself has no [format]. */
     class Ref(val width: Int, val height: Int, val format: Int?, val written: Int) {
@@ -166,7 +168,13 @@ internal class WgslNetwork(
     }
 
     /** [format] and [access]: the type's template arguments, else empty. */
-    private class Found(val binding: Binding, val format: String, val access: String)
+    /** [used] false: declared but never read, so the pipeline's layout has no such binding. */
+    private class Found(
+        val binding: Binding,
+        val format: String,
+        val access: String,
+        val used: Boolean = true,
+    )
 
     private class Draft {
         var desc: String? = null
@@ -212,6 +220,20 @@ internal class WgslNetwork(
         private const val MAX_HALO = 256
         private const val MAX_PASSES = 64
 
+        /**
+         * The image's min, max and average, which a pass reads by declaring
+         * `@group(0) @binding(n) var<uniform> name: ImageStats;` - see [ImageStats]. Added to every
+         * pass; field order is [ImageStats]'s buffer's.
+         */
+        const val STATS_STRUCT = """
+
+struct ImageStats {
+    minimum: vec4<f32>,
+    maximum: vec4<f32>,
+    average: vec4<f32>,
+}
+"""
+
         /** Texels past its footprint a [Sampler] reads without `//!REACH`: Catmull-Rom's. */
         const val DEFAULT_REACH = 2
         private const val MAX_REACH = 16
@@ -253,6 +275,10 @@ internal class WgslNetwork(
         private val COMMENT = Regex("""//[^\r\n]*|/\*[\s\S]*?\*/""")
         private val IMMEDIATE = Regex("""\bvar\s*<\s*immediate\s*>\s*\w+\s*:\s*(\w+)""")
         private val HOOK_STRUCT = Regex("""\bstruct\s+HookInfo\b""")
+        private val STATS_BINDING = Regex(
+            """@group\(0\)\s*@binding\((\d+)\)\s*var\s*<\s*uniform\s*>\s*(\w+)\s*:\s*ImageStats\b"""
+        )
+        private val STATS_DEFINED = Regex("""\bstruct\s+ImageStats\b""")
 
         private val FORMATS = mapOf(
             "rgba16float" to TextureFormat.RGBA16Float,
@@ -469,7 +495,16 @@ internal class WgslNetwork(
                         Binding(toIntOrNull(m.groupValues[1]) ?: bad("$name: binding index"), kind),
                         m.groupValues[3], m.groupValues[4]
                     )
+                }.toList() + STATS_BINDING.findAll(code).map { m ->
+                    val reads = Regex("""\b${m.groupValues[2]}\b""").findAll(COMMENT.replace(code, "")).count()
+                    Found(
+                        Binding(toIntOrNull(m.groupValues[1]) ?: bad("$name: binding index"), Kind.Stats),
+                        "", "", used = reads > 1,
+                    )
                 }.toList()
+                require(found.count { it.binding.kind == Kind.Stats } <= 1) {
+                    "$name: ImageStats is bound once"
+                }
                 // Only group 0 is bound; any other would be missing at draw time.
                 require(GROUP.findAll(code).count() == found.size) {
                     "$name: every binding must be `@group(0) @binding(n) var name: type;`"
@@ -518,13 +553,16 @@ internal class WgslNetwork(
                 require(!HOOK_STRUCT.containsMatchIn(uncommented)) {
                     "$name: HookInfo is added to every pass; don't define it"
                 }
+                require(!STATS_DEFINED.containsMatchIn(uncommented)) {
+                    "$name: ImageStats is added to every pass; don't define it"
+                }
                 val stage = Stage(
                     name, code, d.binds, save,
                     SzExpr.parse(d.width ?: "HOOKED.w", sizes),
                     SzExpr.parse(d.height ?: "HOOKED.h", sizes),
                     d.`when`?.let { SzExpr.parse(it, nominal) },
                     d.halo?.let(::halo),
-                    found.map { it.binding }.sortedBy { it.index },
+                    found.filter { it.used }.map { it.binding }.sortedBy { it.index },
                     format, blockX, blockY, declared[i], immediates.isNotEmpty(),
                 )
                 if (save != null) saved.add(save)

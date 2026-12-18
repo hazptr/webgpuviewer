@@ -122,6 +122,8 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
 
     fun runsAt(pageScale: Float) = running(pageScale).isNotEmpty()
 
+    fun readsStats(pageScale: Float) = running(pageScale).any { it.readsStats(pageScale) }
+
     fun names(pageScale: Float) = running(pageScale).map { it.name }
 
     /** Output pixels per input pixel, over all running filters. */

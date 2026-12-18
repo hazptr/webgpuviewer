@@ -31,6 +31,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
 """
 
     @Test
+    fun stats() {
+        val decl = "@group(0) @binding(2) var<uniform> s: ImageStats;\n"
+        val statsPass = pass.replace("@compute", decl + "@compute").replace("{}", "{ let m = s.minimum; }")
+        val stage = WgslNetwork.parse(statsPass).stages.single()
+        assertTrue(stage.readsStats)
+        assertEquals(WgslNetwork.Kind.Stats, stage.bindings.single { it.index == 2 }.kind)
+        assertTrue(!WgslNetwork.parse(pass).stages.single().readsStats)
+        // Declared but unread: the pipeline has no such binding, and nothing is measured.
+        val unread = WgslNetwork.parse(pass.replace("@compute", decl + "@compute")).stages.single()
+        assertTrue(!unread.readsStats)
+        assertTrue(unread.bindings.none { it.index == 2 })
+
+        fails("bound twice", pass.replace("@compute", decl + decl.replace("(2)", "(3)") + "@compute"))
+        fails("a storage ImageStats", pass.replace("@compute", decl.replace("uniform", "storage") + "@compute"))
+        fails("defined", pass.replace("@compute", "struct ImageStats { a: f32 }\n@compute"))
+    }
+
+    @Test
     fun expressions() {
         assertEquals(1.0, eval("OUTPUT.w HOOKED.w / 1.3 >", "OUTPUT.w" to 300.0, "HOOKED.w" to 200.0), 0.0)
         assertEquals(0.0, eval("OUTPUT.w HOOKED.w / 1.3 >", "OUTPUT.w" to 200.0, "HOOKED.w" to 200.0), 0.0)

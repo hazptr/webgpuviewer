@@ -86,6 +86,7 @@ Every binding is in `@group(0)`, each with its own index. The names below are ex
 | `var input_tex: texture_2d<f32>;` | One per `//!BIND`, in its order. |
 | `var output_tex: texture_storage_2d<rgba16float, write>;` | Exactly one, write-only; `rgba16float` or `rgba8unorm`. The pass's output takes this format. |
 | `var linear_sampler: sampler;` | Optional: bilinear, clamped to the edge. |
+| `var<uniform> stats: ImageStats;` | Optional, at most one: the image's [stats](#stats). |
 
 The entry point is
 
@@ -134,6 +135,52 @@ Which names each takes:
 | `//!WIDTH` / `//!HEIGHT` | `NAME.w` and `NAME.h` of `HOOKED`, `OUTPUT` or an earlier pass's `//!SAVE`. No params. |
 | `//!WHEN` | `HOOKED.w`, `HOOKED.h`, `OUTPUT.w` and `OUTPUT.h` only. |
 | `//!HALO` | Params only. |
+
+### Stats
+
+A pass that declares `@group(0) @binding(n) var<uniform> stats: ImageStats;` reads the image's
+statistics, per channel RGBA. The struct is declared for you, in every pass, so none may define its
+own:
+
+```wgsl
+struct ImageStats {
+    minimum: vec4<f32>,
+    maximum: vec4<f32>,
+    average: vec4<f32>,
+}
+```
+
+- **Of what:** an image filter gets its image's; a tile filter, its page's, a spread's two images
+  together. The same in every block and tile, so they don't show the tile grid.
+- **Values:** the image as decoded, before any filter: stored values, sRGB-encoded, extended sRGB
+  in an HDR image. Not weighted by alpha; NaN and infinities left out.
+- **Not of earlier work:** every pass of every filter gets the same values, whatever ran before it.
+  A filter that should measure the image as it arrives goes first in its list.
+- **Read it:** a declaration the pass never reads binds nothing, and nothing is measured for it.
+- **When:** measured only when a pass that runs declares it, once per image, and again when the
+  image's contents are rewritten, as a progressive load does.
+- **Nothing to measure** (a page with no image of its own, or a channel with no finite value):
+  minimum 0, maximum 1, average 0.5. The same if measuring fails on the device.
+
+```wgsl
+//!DESC auto-levels
+//!BIND HOOKED
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> stats: ImageStats;
+@group(0) @binding(2) var output_tex: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (any(id.xy >= textureDimensions(output_tex))) {
+        return;
+    }
+    let lo = stats.minimum.rgb;
+    let hi = stats.maximum.rgb;
+    let c = textureLoad(input_tex, id.xy, 0);
+    let rgb = (c.rgb - lo) / max(hi - lo, vec3<f32>(1e-3));
+    textureStore(output_tex, id.xy, vec4<f32>(rgb, c.a));
+}
+```
 
 ### HookInfo
 
