@@ -56,10 +56,11 @@ class Mipmap(
         private const val UPLOAD_CHUNK_BYTES = 1 shl 20
 
         /**
-         * Render thread time [upload] takes before yielding. A yield per chunk waits out a frame
-         * each, which held a large page's upload to about a chunk per frame.
+         * Share of a display frame [upload] keeps the render thread for before yielding; the rest is for
+         * drawing the frame it held up. A yield per chunk waits out a frame each, which held a large
+         * page's upload to about a chunk per frame.
          */
-        private const val UPLOAD_SLICE_NANOS = 6_000_000L
+        private const val UPLOAD_FRAME_SHARE = 0.25
 
         /** Texel multiple every tile copy is widened to - see [writeSpan]. Two isn't enough. */
         private const val COPY_ALIGNMENT = 4
@@ -252,7 +253,7 @@ class Mipmap(
                     writeSpan(texture, pixels, x, tileWidth, x, x + tileWidth, y + row, row, rows)
 
                     row += rows
-                    if (System.nanoTime() - sliceStart >= UPLOAD_SLICE_NANOS) {
+                    if (System.nanoTime() - sliceStart >= WebGpuRenderer.frameNanos * UPLOAD_FRAME_SHARE) {
                         yield()
                         sliceStart = System.nanoTime()
                     }
