@@ -417,9 +417,9 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     /**
      * Draw at most one frame per display frame, for as long as anything is [dirty].
      *
-     * While scrolling or turning, frames show a display frame later than they could ([FramePacer]), and the next is
-     * captured while the last still draws: a slow frame eats into that spare one instead of holding the
-     * page still and then jumping.
+     * While scrolling or turning, the next frame is captured while the last still draws, and where the
+     * platform allows, frames show a display frame later than they could ([FramePacer]): a slow frame eats
+     * into that spare one instead of holding the page still and then jumping.
      *
      * A frame loop, not a pass per invalidate: a fling step, a fade step, a decode and the tile
      * worker all land in one frame. [renderWake] carries no count, so a draw clearing [dirty]
@@ -466,7 +466,9 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
                 moving = holdsPosition || moving && pacer.pacing,
                 handover = onScreenPages.any { it.isComposed },
             ) ?: NativeWindow.TIMESTAMP_AUTO
-            mayDrawAhead = holdsPosition && pacer?.pacing == true
+            // Without a pacer frames show as they come, and one drawn ahead still keeps a slow one from
+            // costing the next its turn.
+            mayDrawAhead = holdsPosition && pacer?.pacing != false
             val previous = drawing?.takeIf { it.isActive }
             ahead = previous
             drawing = launch(dispatcher) {
