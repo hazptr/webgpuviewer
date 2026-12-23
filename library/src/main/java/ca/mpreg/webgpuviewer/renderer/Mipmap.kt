@@ -11,6 +11,7 @@ import androidx.webgpu.GPUTexelCopyTextureInfo
 import androidx.webgpu.GPUTexture
 import androidx.webgpu.GPUTextureDescriptor
 import androidx.webgpu.GPUTextureView
+import androidx.webgpu.GPUTextureViewDescriptor
 import androidx.webgpu.TextureFormat
 import androidx.webgpu.TextureUsage
 import ca.mpreg.webgpuviewer.renderer.Mipmap.Companion.COPY_ALIGNMENT
@@ -67,6 +68,14 @@ class Mipmap(
 
         /** Texel multiple every tile copy is widened to - see [writeSpan]. Two isn't enough. */
         private const val COPY_ALIGNMENT = 4
+
+        /** For a texture of [format] that [srgbView] reads. */
+        private fun viewFormats(format: Int): IntArray =
+            if (WebGpuRenderer.srgbViews && format == TextureFormat.RGBA8Unorm) {
+                intArrayOf(TextureFormat.RGBA8UnormSrgb)
+            } else {
+                intArrayOf()
+            }
 
         /** [writeSpan]'s padded rows: one per uploading thread, grown, never shrunk. */
         private val padScratch = ThreadLocal<ByteBuffer>()
@@ -177,6 +186,7 @@ class Mipmap(
                 size = GPUExtent3D(alignedWidth(w), h),
                 format = format,
                 usage = TextureUsage.TextureBinding or TextureUsage.CopyDst or TextureUsage.RenderAttachment,
+                viewFormats = viewFormats(format),
             )
         )
         ErrorScopes.pop(device) { onOutOfMemory() }
@@ -191,6 +201,7 @@ class Mipmap(
         val i = row * tilesCols + column
         val flags = allocated ?: return
         if (!flags[i]) return
+        srgbViews.remove(i)?.close()
         // Destroyed after the queue's work with it completes.
         textureViews[i].close()
         textures[i].destroyAndRelease()
@@ -241,6 +252,7 @@ class Mipmap(
                         size = GPUExtent3D(alignedWidth(tileWidth), tileHeight),
                         format = format,
                         usage = TextureUsage.TextureBinding or TextureUsage.CopyDst or TextureUsage.RenderAttachment,
+                        viewFormats = viewFormats(format),
                     )
                 )
                 textures.add(texture)
@@ -292,11 +304,34 @@ class Mipmap(
     private var tiles: MutableList<GPUTexture> = mutableListOf()
     private var tileViews: MutableList<GPUTextureView> = mutableListOf()
 
+    /** By tile, made when first drawn. */
+    private val srgbViews = HashMap<Int, GPUTextureView>()
+
+    /**
+     * Tile [column], [row] read as linear light: decoded before the sampler blends it. Null where the
+     * device or the format has no such view - see [WebGpuRenderer.srgbViews].
+     */
+    fun srgbView(column: Int, row: Int): GPUTextureView? {
+        val i = row * tilesCols + column
+        if (!hasSrgbViews || !isAllocated(column, row)) return null
+        return srgbViews.getOrPut(i) {
+            textures[i].createView(
+                GPUTextureViewDescriptor(
+                    usage = TextureUsage.TextureBinding, format = TextureFormat.RGBA8UnormSrgb
+                )
+            )
+        }
+    }
+
+    // Not a texture handed in, made without [viewFormats].
+    private var hasSrgbViews = viewFormats(format).isNotEmpty()
+
     private var cachedQuad: Quad? = null
 
     constructor(texture: GPUTexture, scale: Float, tilesize: Int) : this(
         texture.width, texture.height, scale, 1, 1, tilesize, texture.format
     ) {
+        hasSrgbViews = false
         textures.add(texture)
         val view = texture.createView()
         textureViews.add(view)
@@ -318,6 +353,7 @@ class Mipmap(
                 size = GPUExtent3D(alignedWidth(width), height),
                 format = format,
                 usage = TextureUsage.TextureBinding or TextureUsage.CopyDst or TextureUsage.RenderAttachment or TextureUsage.StorageBinding,
+                viewFormats = viewFormats(format),
             )
         )
 
@@ -359,6 +395,8 @@ class Mipmap(
         val flags = allocated
         textureViews.forEachIndexed { i, view -> if (flags == null || flags[i]) view.close() }
         textureViews.clear()
+        srgbViews.values.forEach { it.close() }
+        srgbViews.clear()
         tileViews.clear()
         textures.forEachIndexed { i, tex -> if (flags == null || flags[i]) tex.destroyAndRelease() }
         textures.clear()

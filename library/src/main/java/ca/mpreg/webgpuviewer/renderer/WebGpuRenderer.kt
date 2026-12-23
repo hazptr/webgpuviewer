@@ -63,6 +63,13 @@ class WebGpuRenderer {
         var maxTextureDimension2D = 4096
             private set
 
+        /**
+         * Whether an 8-bit texture can be read through an sRGB view, so the sampler blends in linear light.
+         * Not in Compatibility mode, which is all some devices have.
+         */
+        internal var srgbViews = false
+            private set
+
         /** What every draw's immediates fit in; several use all of it. */
         private const val IMMEDIATE_BYTES = 64
         private val mutex = Mutex()
@@ -196,12 +203,9 @@ class WebGpuRenderer {
                     adapter =
                         instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
 
-                    val requiredFeatures =
-                        if (adapter.hasFeature(FeatureName.TimestampQuery)) {
-                            intArrayOf(FeatureName.TimestampQuery)
-                        } else {
-                            intArrayOf()
-                        }
+                    val requiredFeatures = intArrayOf(
+                        FeatureName.TimestampQuery, FeatureName.CoreFeaturesAndLimits
+                    ).filter { adapter.hasFeature(it) }.toIntArray()
 
                     val adapterLimits = adapter.getLimits()
 
@@ -237,6 +241,7 @@ class WebGpuRenderer {
                             ),
                         )
                     )
+                    srgbViews = device.hasFeature(FeatureName.CoreFeaturesAndLimits)
                     val limits = device.getLimits()
                     maxTextureDimension2D = limits.maxTextureDimension2D
                     Log.i(
