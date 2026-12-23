@@ -2412,6 +2412,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         workerScope.launch {
             try {
                 while (true) {
+                    if (moving) {
+                        // A finger held still draws no frames, hence the timeout. Ahead of the wait for
+                        // the queue, or the first tile's time would include that frame's.
+                        frameEnded.tryReceive()
+                        withTimeoutOrNull(MOVING_FRAME_WAIT) { frameEnded.receive() }
+                    }
                     if (!timestampsSupported) {
                         try {
                             awaitPumped { device.queue.onSubmittedWorkDone() }
@@ -2422,11 +2428,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                             break
                         }
                         timeNextSubmit = true
-                    }
-                    if (moving) {
-                        // A finger held still draws no frames, hence the timeout.
-                        frameEnded.tryReceive()
-                        withTimeoutOrNull(MOVING_FRAME_WAIT) { frameEnded.receive() }
                     }
                     var spentNs = 0.0
                     var generated = 0

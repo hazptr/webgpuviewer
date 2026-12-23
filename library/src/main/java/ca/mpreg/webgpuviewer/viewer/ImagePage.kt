@@ -369,11 +369,19 @@ open class ImagePage {
         // Bumped by each [animate], so a loop it replaced can't swap or keep a back image.
         private var animationGeneration = 0
 
-        // Wakes an animation paused off screen.
+        // Wakes an animation waiting to be near the screen, or on it.
         private val shown = Channel<Unit>(Channel.CONFLATED)
 
+        @Volatile
+        private var cameOnScreenAt = 0L
+
         override fun cameOnScreen() {
+            cameOnScreenAt = SystemClock.uptimeMillis()
             super.cameOnScreen()
+            shown.trySend(Unit)
+        }
+
+        override fun cameWithinReach() {
             shown.trySend(Unit)
         }
 
@@ -433,7 +441,7 @@ open class ImagePage {
          *
          * Two images take turns: the next frame uploads into the hidden one while the other
          * shows, so a frame is never seen half-written and swaps in on time. Holds its frame
-         * while off screen, with the next one uploaded.
+         * while off screen, with the next one uploaded if the page is next to one on screen.
          */
         @Synchronized
         fun animate(
@@ -495,12 +503,14 @@ open class ImagePage {
         ) {
             var front = image ?: return
             var back: Image? = null
-            val changes = FrameChanges(front.width, front.height)
+            val changes = FrameChanges(front.width, front.height, front.sourcePixelBytes)
             var shownAt = SystemClock.uptimeMillis()
             var showFor = firstDuration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
 
             while (true) {
-                // Ahead of the wait for the screen, so arriving there costs no decode or upload.
+                // Prepared a page ahead, so arriving on screen costs no decode or upload. No further: it
+                // takes a second image.
+                while (parent?.isWithinReach(this) != true) shown.receive()
                 val frame = next() ?: return
                 val duration = frame.duration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
                 try {
@@ -527,10 +537,9 @@ open class ImagePage {
                     frame.close()
                 }
 
-                if (!isOnScreen) {
-                    while (!isOnScreen) shown.receive()
-                    shownAt = SystemClock.uptimeMillis()
-                }
+                while (!isOnScreen) shown.receive()
+                // It may have arrived while this frame was prepared.
+                shownAt = maxOf(shownAt, cameOnScreenAt)
                 val due = shownAt + showFor
                 val wait = due - SystemClock.uptimeMillis()
                 if (wait > 0) delay(wait)
@@ -1021,11 +1030,6 @@ open class ImagePage {
         /** Whether there is a frame to hand over to, so the overlay knows it may step aside. */
         internal val hasSnapshot: Boolean get() = snapshot != null
 
-        /** Where [snapshot]'s top-left sits on the page; off zero only when [contentBounds] cropped it. */
-        @Volatile
-        internal var snapshotOrigin: IntOffset = IntOffset.Zero
-            private set
-
         /**
          * The snapshot, always, even while the window also carries this page: overlap is invisible, and swapping
          * leaves a blank frame at each handover (window awaits a traversal, surface awaits a redraw).
@@ -1033,6 +1037,8 @@ open class ImagePage {
          * Never [ImageSingle]'s own image: an inherited [animate] would drive [currentFrameImage], which this ignores.
          */
         override val currentImage: Image? get() = snapshot
+
+        override val isComposed: Boolean get() = true
 
         /**
          * Bumped per landed capture. Separate from the snapshot's: a resize restarts that from zero, and a version
@@ -1055,7 +1061,7 @@ open class ImagePage {
          * Takes [pixels] ([size] RGBA8 off the live overlay, from [origin] on the page) as the image drawn
          * while moving.
          *
-         * Updates in place when the size matches; otherwise a new image, the old one freed on the render thread
+         * Updates in place when the size and place match; otherwise a new image, the old one freed on the render thread
          * behind frames still sampling it. If cleaned up meanwhile, whatever this made is freed instead.
          */
         internal suspend fun capture(
@@ -1069,10 +1075,11 @@ open class ImagePage {
             if (!WebGpuRenderer.isAvailable) return@withLock
 
             val existing = snapshot
-            if (existing != null && existing.width == size.width && existing.height == size.height) {
+            if (existing != null && existing.width == size.width && existing.height == size.height &&
+                existing.pageOrigin == origin
+            ) {
                 // False once cleanup has freed it part way.
                 if (existing.update(pixels)) {
-                    snapshotOrigin = origin
                     captures.incrementAndGet()
                     invalidate()
                 }
@@ -1088,11 +1095,11 @@ open class ImagePage {
             }
             backgroundColor?.let { image.backgroundColor = it }
             image.useImageLut = false
+            image.pageOrigin = origin
             // Against [cleanup], which swaps [snapshot] out under the same lock: exactly one side
             // frees each image.
             val kept = synchronized(this) {
                 if (destroyed) false else {
-                    snapshotOrigin = origin
                     snapshot = image
                     true
                 }
@@ -1284,6 +1291,14 @@ open class ImagePage {
         override fun cameOnScreen() {
             left?.cameOnScreen()
             right?.cameOnScreen()
+        }
+
+        override val isComposed: Boolean
+            get() = left?.isComposed == true || right?.isComposed == true
+
+        override fun cameWithinReach() {
+            left?.cameWithinReach()
+            right?.cameWithinReach()
         }
 
         /** True when either side paints itself rather than blitting a decoded image. */
@@ -1840,6 +1855,12 @@ open class ImagePage {
     internal open fun cameOnScreen() {
         onInvalidate?.invoke()
     }
+
+    /** Whether any of it is composed, and so may be drawn by the window rather than the viewer. */
+    internal open val isComposed: Boolean get() = false
+
+    /** Called as this page becomes the one before or after those drawn. */
+    internal open fun cameWithinReach() {}
 
     internal open fun attach(
         parent: ImageViewerState, scope: CoroutineScope?, onInvalidate: () -> Unit

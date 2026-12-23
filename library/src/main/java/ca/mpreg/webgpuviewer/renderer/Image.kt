@@ -3,6 +3,7 @@ package ca.mpreg.webgpuviewer.renderer
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Log
+import androidx.compose.ui.unit.IntOffset
 import androidx.webgpu.GPUTexture
 import androidx.webgpu.GPUTextureView
 import androidx.webgpu.TextureFormat
@@ -80,6 +81,9 @@ class Image private constructor(
 
     var backgroundColor: Int = 0xFF000000.toInt()
 
+    /** Where a capture of part of a page has its top-left on that page. Set before the image is shown. */
+    internal var pageOrigin: IntOffset = IntOffset.Zero
+
     internal var useImageLut = true
 
     /**
@@ -113,6 +117,9 @@ class Image private constructor(
      */
     internal var hdrFit: HdrFit? = null
         private set
+
+    /** Bytes a pixel takes in what [update] and [twin] are given. */
+    internal val sourcePixelBytes: Int get() = if (isHdr || hdrFit != null) 8 else 4
 
     internal class HdrFit(val peak: Float, val target: Float)
 

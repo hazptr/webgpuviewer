@@ -328,6 +328,21 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     internal fun isOnScreen(page: ImagePage): Boolean = onScreenPages.any { it.covers(page) }
 
+    /** The pages either side of [onScreenPages], as of the last frame. Set after those. */
+    @Volatile
+    protected var nextPages: List<ImagePage> = emptyList()
+        set(value) {
+            val was = field
+            field = value
+            value.forEach { if (it !in was) it.cameWithinReach() }
+        }
+
+    protected open fun neighbours(): List<ImagePage> = listOfNotNull(getPage(-1), getPage(1))
+
+    /** Whether [page] is on screen or next to a page that is. */
+    internal fun isWithinReach(page: ImagePage): Boolean =
+        isOnScreen(page) || nextPages.any { it.covers(page) }
+
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
         this.renderer.init(scope, surface, width, height)
@@ -402,7 +417,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     /**
      * Draw at most one frame per display frame, for as long as anything is [dirty].
      *
-     * While moving, frames show a display frame later than they could ([FramePacer]), and the next one is
+     * While scrolling or turning, frames show a display frame later than they could ([FramePacer]), and the next is
      * captured while the last still draws: a slow frame eats into that spare one instead of holding the
      * page still and then jumping.
      *
@@ -420,12 +435,13 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         var drawing: Job? = null
         // The frame before [drawing], while that waits for it.
         var ahead: Job? = null
+        var mayDrawAhead = false
         while (true) {
             pacer?.request()
             // Paced either way: called without a clock, the loop would spin on whatever is dirty.
             val frameNanos = frameClock?.withFrameNanos { it } ?: run { delay(8); 0L }
             // Still drawing: leave [dirty] set for the next frame.
-            if (drawing?.isActive == true && (pacer?.pacing != true || ahead?.isActive == true)) continue
+            if (drawing?.isActive == true && (!mayDrawAhead || ahead?.isActive == true)) continue
             // Anything invalidating from here belongs to the next frame.
             if (!dirty.getAndSet(false)) {
                 renderWake.receive()
@@ -434,12 +450,23 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             // Drop the wake this frame's invalidate left, or going idle costs a spurious one.
             renderWake.tryReceive()
             // Hidden under the window. Uncovering invalidates, so the surface catches up then.
-            if (windowCovers()) continue
+            if (windowCovers()) {
+                // The next page may be a new one, to have ready for the turn.
+                nextPages = neighbours()
+                continue
+            }
             // Captured here, drawn on the GPU thread below - see this function's doc.
             val snapshot = captureRenderState() ?: continue
             val moving = isMoving(snapshot)
             tiles.moving = moving
-            val showAt = pacer?.showAt(frameNanos, moving) ?: NativeWindow.TIMESTAMP_AUTO
+            val holdsPosition = moving && holdsPosition(snapshot)
+            val showAt = pacer?.showAt(
+                frameNanos,
+                // A run goes on through frames that don't, for even steps.
+                moving = holdsPosition || moving && pacer.pacing,
+                handover = onScreenPages.any { it.isComposed },
+            ) ?: NativeWindow.TIMESTAMP_AUTO
+            mayDrawAhead = holdsPosition && pacer?.pacing == true
             val previous = drawing?.takeIf { it.isActive }
             ahead = previous
             drawing = launch(dispatcher) {
@@ -521,6 +548,15 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         return false
     }
 
+    /**
+     * Whether [snapshot] says where its pages are. If not they draw where they are by then, and a frame
+     * captured ahead would show at the time meant for an earlier position.
+     */
+    protected open fun holdsPosition(snapshot: Any): Boolean {
+        val s = snapshot as? RenderSnapshot ?: return false
+        return s.offset != 0f && s.currentPage.animationJob?.isActive != true
+    }
+
     /** Whether [snapshot] moves, so [holdUntilFinal] paints it live. Unknown snapshots don't. */
     protected open fun isMoving(snapshot: Any): Boolean {
         val s = snapshot as? RenderSnapshot ?: return false
@@ -556,6 +592,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     protected open fun captureRenderState(): Any? {
         val currentPage = getPage(0) ?: run {
             onScreenPages = emptyList()
+            nextPages = emptyList()
             return EmptySnapshot
         }
         val offset = pageOffset
@@ -569,6 +606,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         // Only prewarms while at rest - see renderSnapshot - so a turn in flight needs no lookup.
         val nextPage = if (offset == 0f) getPage(1) else null
         onScreenPages = listOfNotNull(currentPage, adjacentPage)
+        nextPages = neighbours()
         return RenderSnapshot(
             currentPage, adjacentPage, nextPage, offset, transition, firstPos, currentPos
         )
@@ -683,6 +721,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     fun cleanup() {
         animationJob?.cancel()
         onScreenPages = emptyList()
+        nextPages = emptyList()
         // Held by an object that outlives this state, so it has to be dropped by hand - but only
         // if it is still ours: a replacement viewer inits before the one it replaces cleans up.
         if (Hdr.requestFrame === invalidateCallback) Hdr.requestFrame = null

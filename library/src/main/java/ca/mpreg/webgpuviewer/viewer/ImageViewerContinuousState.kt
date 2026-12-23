@@ -226,6 +226,12 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
 
     override val heldPages: List<ImagePage> get() = onScreenPages - marginPages.toSet()
 
+    override fun neighbours(): List<ImagePage> =
+        listOfNotNull(getPage(-pagesAbove - 1), getPage(pagesBelow + 1))
+
+    // The camera is captured; pages have no position of their own here.
+    override fun holdsPosition(snapshot: Any): Boolean = true
+
     /**
      * Pages the last frame reached below and above the current one. How many the viewport shows
      * depends on the zoom, so a decode window must follow this rather than a fixed count.
@@ -741,6 +747,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         marginPages = margin
         pagesBelow = below
         pagesAbove = above
+        nextPages = neighbours()
 
         if (scrolledThrough == null) {
             scrolledThrough = getPage(-1)?.takeIf { getPageHeight(it) > 0f }
@@ -871,7 +878,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                             val docCenterY = vp.docTop + 0.5f * vp.contentHeight + shiftY +
                                     pageScale * sideScale * image.offsetY
                             // A composed page lands where the window draws it - see [composeLeft].
-                            val origin = (page as? ImagePage.Compose)?.snapshotOrigin
+                            val origin = image.pageOrigin.takeIf { page is ImagePage.Compose }
                             val targetX = if (origin != null) {
                                 composeLeft(
                                     anchorX,

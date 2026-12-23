@@ -585,6 +585,9 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
         private var failures = 0
         private var unsizedPasses = 0
 
+        /** As [unsizedPasses], with [ImagePage.Compose.contentBounds] still empty; past the cap, the whole page is captured. */
+        private var emptyPasses = 0
+
         /** Last failure time; a page given up on is retried after a cool-down. */
         private var failedAtNanos = 0L
 
@@ -691,14 +694,21 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
 
             // Read after the layout that sets it. Still empty is a composition yet to land.
             val whole = IntRect(0, 0, page.width, page.height)
-            val bounds = page.contentBounds?.takeIf { page.parent is ImageViewerContinuousState }
-                ?.intersect(whole) ?: whole
-            if (bounds.isEmpty) return
+            val content = page.contentBounds?.takeIf { page.parent is ImageViewerContinuousState }
+            var bounds = content?.intersect(whole) ?: whole
+            if (bounds.isEmpty) {
+                if (++emptyPasses < MAX_UNSIZED_PASSES) return
+                bounds = whole
+            } else {
+                emptyPasses = 0
+            }
 
             // Cleared only once a frame is sent: a capture skipped for an in-flight upload must retry, or
             // the drag's settled frame never reaches the screen.
             dirty = false
             upload(bounds)
+            // Compose lays out changed content from the draw, which this one was cut for too early.
+            if (content != null && page.contentBounds != content) dirty = true
         }
 
         /**

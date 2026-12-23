@@ -6,9 +6,11 @@ import java.util.zip.CRC32
 
 /**
  * Finds what an animation's frame has to upload into an image last written two frames earlier, the
- * other of the two that [ImagePage.ImageSingle.animate] swaps. Frames are [width] x [height].
+ * other of the two that [ImagePage.ImageSingle.animate] swaps. Frames are [width] x [height], of
+ * [pixelBytes] each.
  */
-internal class FrameChanges(private val width: Int, private val height: Int) {
+internal class FrameChanges(private val width: Int, private val height: Int, pixelBytes: Int) {
+    private val rowBytes = width * pixelBytes
     private val bands = (height + BAND_ROWS - 1) / BAND_ROWS
     private var previous: LongArray? = null
     private var beforePrevious: LongArray? = null
@@ -20,8 +22,6 @@ internal class FrameChanges(private val width: Int, private val height: Int) {
     }
 
     internal fun nextRows(pixels: ByteBuffer): Pair<Int, Int> {
-        // Either texel size: 8-bit, or half-float.
-        val rowBytes = pixels.capacity() / height
         val view = pixels.duplicate()
         val crc = CRC32()
         val sums = LongArray(bands) { band ->
