@@ -53,6 +53,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -432,7 +433,7 @@ open class ImagePage {
          *
          * Two images take turns: the next frame uploads into the hidden one while the other
          * shows, so a frame is never seen half-written and swaps in on time. Holds its frame
-         * while off screen.
+         * while off screen, with the next one uploaded.
          */
         @Synchronized
         fun animate(
@@ -494,19 +495,16 @@ open class ImagePage {
         ) {
             var front = image ?: return
             var back: Image? = null
+            val changes = FrameChanges(front.width, front.height)
             var shownAt = SystemClock.uptimeMillis()
             var showFor = firstDuration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
 
             while (true) {
-                if (!isOnScreen) {
-                    while (!isOnScreen) shown.receive()
-                    shownAt = SystemClock.uptimeMillis()
-                }
-
+                // Ahead of the wait for the screen, so arriving there costs no decode or upload.
                 val frame = next() ?: return
                 val duration = frame.duration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
-                val due = shownAt + showFor
                 try {
+                    val changed = withContext(Dispatchers.Default) { changes.next(frame.pixels) }
                     // Late frames still show, as soon as they're ready: a decode slower than the
                     // frame rate would never catch up by skipping.
                     val target = back
@@ -522,13 +520,18 @@ open class ImagePage {
                             return
                         }
                         back = made
-                    } else if (!target.update(frame.pixels)) {
+                    } else if (!changed.isEmpty && !target.update(frame.pixels, changed)) {
                         return
                     }
                 } finally {
                     frame.close()
                 }
 
+                if (!isOnScreen) {
+                    while (!isOnScreen) shown.receive()
+                    shownAt = SystemClock.uptimeMillis()
+                }
+                val due = shownAt + showFor
                 val wait = due - SystemClock.uptimeMillis()
                 if (wait > 0) delay(wait)
 
