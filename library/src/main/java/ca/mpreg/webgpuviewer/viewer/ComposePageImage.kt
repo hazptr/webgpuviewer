@@ -54,7 +54,8 @@ class ComposePageImage(private val host: ViewGroup) {
         try {
             image.backgroundColor = backgroundColor
             image.useImageLut = false
-            WebGpuRenderer.withContext { _ -> image.mipmaps[0].update(pixels) }
+            // No render mutex: the update waits for the GPU, and nothing draws the image yet.
+            WebGpuRenderer.onDispatcher { _ -> image.mipmaps[0].update(pixels) }
         } catch (e: Throwable) {
             image.cleanup()
             throw e

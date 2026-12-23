@@ -53,7 +53,7 @@ class Mipmap(
          * slack of a frame. A whole 2000x3000 page in one call is ~24MB of memcpy on the render
          * thread, which is several frames' worth.
          */
-        private const val UPLOAD_CHUNK_BYTES = 1 shl 20
+        private const val UPLOAD_CHUNK_BYTES = 1 shl 19
 
         /** As [UPLOAD_CHUNK_BYTES] for [update], which an animation runs while the page moves. */
         private const val UPDATE_CHUNK_BYTES = 1 shl 18
@@ -253,6 +253,7 @@ class Mipmap(
                 var sliceStart = System.nanoTime()
                 while (row < tileHeight) {
                     val rows = min(rowsPerChunk, tileHeight - row)
+                    Uploads.reserve(rows * alignedWidth(tileWidth) * bytesPerPixel)
                     writeSpan(texture, pixels, x, tileWidth, x, x + tileWidth, y + row, row, rows)
 
                     row += rows
@@ -390,9 +391,10 @@ class Mipmap(
                 val x1 = minOf(right, tileX + tilesize, width)
                 var y = y0
                 while (y < y1) {
-                    // Cleanup can only land between chunks.
-                    if (textures.size != tileCount) return false
                     val rows = min(rowsPerChunk, y1 - y)
+                    Uploads.reserve(rows * alignedWidth(x1 - x0) * bytesPerPixel)
+                    // Cleanup can land while this waits.
+                    if (textures.size != tileCount) return false
                     writeSpan(
                         textures[r * tilesCols + c], pixels, tileX, min(tilesize, width - tileX),
                         x0, x1, y, y - tileY, rows,
