@@ -871,22 +871,22 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                             val docCenterY = vp.docTop + 0.5f * vp.contentHeight + shiftY +
                                     pageScale * sideScale * image.offsetY
                             // A composed page lands where the window draws it - see [composeLeft].
-                            val compose = page is ImagePage.Compose
-                            val targetX = if (compose) {
+                            val origin = (page as? ImagePage.Compose)?.snapshotOrigin
+                            val targetX = if (origin != null) {
                                 composeLeft(
                                     anchorX,
                                     s.scale,
                                     dstW
-                                ) + 0.5f * imageScale * image.width
+                                ) + imageScale * (origin.x + 0.5f * image.width)
                             } else {
                                 anchorX + s.scale * docCenterX
                             }
-                            val targetY = if (compose) {
+                            val targetY = if (origin != null) {
                                 composeTop(
                                     anchorY,
                                     s.scale,
                                     vp.docTop
-                                ) + 0.5f * imageScale * image.height
+                                ) + imageScale * (origin.y + 0.5f * image.height)
                             } else {
                                 anchorY + s.scale * docCenterY
                             }

@@ -20,8 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.graphics.withTranslation
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
@@ -609,11 +611,22 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
          */
         fun needsEveryFrame(): Boolean {
             if (released) return false
+            // [ImageViewerState.onReachChanged] wakes the pass when it comes on screen.
+            if (isParked()) return false
             if (placement != null) return true
             if (gaveUp) return false
             if (!page.hasSnapshot || warmup > 0) return true
             return page.isOnScreen
         }
+
+        /**
+         * Whether [page] stands in, off screen, for one still to come: only its slot is needed, and most are
+         * replaced before they show. Composing and capturing each would stall the scroll that brings them in.
+         * Not in a paged viewer, whose turn needs the neighbour's snapshot from its first frame, nor for a
+         * page sized by its content.
+         */
+        private fun isParked(): Boolean = !built && page.isPlaceholder && !page.isOnScreen &&
+                page.size != ComposePageSize.Wrap && page.parent is ImageViewerContinuousState
 
         /** Draws and uploads the composition if anything changed since the last frame. */
         fun captureIfDirty() {
@@ -623,9 +636,10 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             if (!WebGpuRenderer.isAvailable) return
             if (uploading) return
 
+            val parked = isParked()
             // Before the size is resolved, because a page wrapping its content has nothing to
             // measure until the view is attached and the composition has landed in it.
-            if (view.parent == null) {
+            if (!parked && view.parent == null) {
                 warmup = WARMUP_FRAMES
                 addView(view)
                 placeView()
@@ -644,6 +658,7 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
                 // A new size is a new chance.
                 failures = 0
             }
+            if (parked) return
             if (failures >= MAX_FAILURES) {
                 // Transient shortages (mostly memory) pass; retry at idle pace rather than leave the page blank.
                 if (System.nanoTime() - failedAtNanos < FAILURE_COOLDOWN_NANOS) return
@@ -674,10 +689,16 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             // Compose lays out its content from the draw, but not the container, so size it here.
             layoutContent()
 
+            // Read after the layout that sets it. Still empty is a composition yet to land.
+            val whole = IntRect(0, 0, page.width, page.height)
+            val bounds = page.contentBounds?.takeIf { page.parent is ImageViewerContinuousState }
+                ?.intersect(whole) ?: whole
+            if (bounds.isEmpty) return
+
             // Cleared only once a frame is sent: a capture skipped for an in-flight upload must retry, or
             // the drag's settled frame never reaches the screen.
             dirty = false
-            upload()
+            upload(bounds)
         }
 
         /**
@@ -747,16 +768,18 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             view.layout(0, 0, size.width, size.height)
         }
 
-        /** Draws the content into the scratch bitmap and uploads it as the page's image. */
-        private fun upload() {
-            val bitmap = scratchBitmap()
+        /** Draws [bounds] of the content into the scratch bitmap and uploads it as the page's image. */
+        private fun upload(bounds: IntRect) {
+            val bitmap = scratchBitmap(bounds.width, bounds.height)
             val buffer = pixels ?: return
             val size = IntSize(bitmap.width, bitmap.height)
 
             canvas.setBitmap(bitmap)
             try {
                 canvas.drawColor(page.backgroundColor ?: 0, PorterDuff.Mode.SRC)
-                view.draw(canvas)
+                canvas.withTranslation(-bounds.left.toFloat(), -bounds.top.toFloat()) {
+                    view.draw(this)
+                }
             } finally {
                 canvas.setBitmap(null)
             }
@@ -770,7 +793,7 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             uploading = true
             scope.launch {
                 try {
-                    page.capture(buffer, size)
+                    page.capture(buffer, size, bounds.topLeft)
                     failures = 0
                     // [ImagePage.invalidate] only redraws a page already on screen; a first frame isn't, so
                     // ask the viewer directly.
@@ -798,11 +821,11 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             pixels = null
         }
 
-        /** The page-sized bitmap this draws into, reallocated only when the page resizes. */
-        private fun scratchBitmap(): Bitmap {
+        /** The capture-sized bitmap this draws into, reallocated only when that changes. */
+        private fun scratchBitmap(width: Int, height: Int): Bitmap {
             val existing = scratch
             if (existing != null && !existing.isRecycled &&
-                existing.width == page.width && existing.height == page.height
+                existing.width == width && existing.height == height
             ) {
                 return existing
             }
@@ -812,8 +835,8 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             pixels = null
             // ARGB_8888 is RGBA byte order, matching RGBA8Unorm; writeTexture needs a direct native-order
             // buffer. Sides are capped by [maxCaptureSide], so this fits an Int.
-            val bitmap = Bitmap.createBitmap(page.width, page.height, Bitmap.Config.ARGB_8888)
-            pixels = ByteBuffer.allocateDirect(page.width * page.height * Int.SIZE_BYTES)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            pixels = ByteBuffer.allocateDirect(width * height * Int.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder())
             return bitmap.also { scratch = it }
         }
