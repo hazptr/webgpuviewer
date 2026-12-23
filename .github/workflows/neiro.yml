@@ -1,0 +1,40 @@
+# Builds the version of the library Neiro ships, from this branch. The AAR and its POM go into Neiro's repository.
+name: Neiro build
+
+on:
+  push:
+    branches:
+      - neiro
+
+permissions:
+  contents: read
+
+env:
+  VERSION: "60.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v3
+      - run: ./gradlew :library:build :library:generatePomFileForMavenPublication
+      - name: Lay out as a Maven repository
+        run: |
+          set -e
+          dir="maven/ca/mpreg/webgpuviewer/$VERSION"
+          mkdir -p "$dir"
+          cp library/build/outputs/aar/library-release.aar "$dir/webgpuviewer-$VERSION.aar"
+          sed "0,/<version>.*-SNAPSHOT<\/version>/s//<version>$VERSION<\/version>/" \
+            library/build/publications/maven/pom-default.xml | sed '/published-with-gradle-metadata/d' \
+            > "$dir/webgpuviewer-$VERSION.pom"
+          grep -q "<version>$VERSION</version>" "$dir/webgpuviewer-$VERSION.pom"
+          sha256sum "$dir"/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maven
+          path: maven
