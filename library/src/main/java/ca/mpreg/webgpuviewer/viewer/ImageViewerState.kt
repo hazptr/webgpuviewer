@@ -28,6 +28,7 @@ import ca.mpreg.webgpuviewer.filter.FullscreenFilterChain
 import ca.mpreg.webgpuviewer.filter.Lut3d
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
+import ca.mpreg.webgpuviewer.renderer.NativeWindow
 import ca.mpreg.webgpuviewer.renderer.ImageFilter
 import ca.mpreg.webgpuviewer.renderer.Sampler
 import ca.mpreg.webgpuviewer.renderer.TileRenderer
@@ -401,6 +402,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     /**
      * Draw at most one frame per display frame, for as long as anything is [dirty].
      *
+     * While moving, frames show a display frame later than they could ([FramePacer]), and the next one is
+     * captured while the last still draws: a slow frame eats into that spare one instead of holding the
+     * page still and then jumping.
+     *
      * A frame loop, not a pass per invalidate: a fling step, a fade step, a decode and the tile
      * worker all land in one frame. [renderWake] carries no count, so a draw clearing [dirty]
      * doesn't leave that frame's remaining invalidates to wait out a frame each.
@@ -411,12 +416,16 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
      */
     suspend fun collect() = coroutineScope {
         val frameClock = currentCoroutineContext()[MonotonicFrameClock]
+        val pacer = FramePacer.create()
         var drawing: Job? = null
+        // The frame before [drawing], while that waits for it.
+        var ahead: Job? = null
         while (true) {
+            pacer?.request()
             // Paced either way: called without a clock, the loop would spin on whatever is dirty.
-            if (frameClock != null) frameClock.withFrameNanos { } else delay(8)
+            val frameNanos = frameClock?.withFrameNanos { it } ?: run { delay(8); 0L }
             // Still drawing: leave [dirty] set for the next frame.
-            if (drawing?.isActive == true) continue
+            if (drawing?.isActive == true && (pacer?.pacing != true || ahead?.isActive == true)) continue
             // Anything invalidating from here belongs to the next frame.
             if (!dirty.getAndSet(false)) {
                 renderWake.receive()
@@ -428,11 +437,16 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             if (windowCovers()) continue
             // Captured here, drawn on the GPU thread below - see this function's doc.
             val snapshot = captureRenderState() ?: continue
-            tiles.moving = isMoving(snapshot)
+            val moving = isMoving(snapshot)
+            tiles.moving = moving
+            val showAt = pacer?.showAt(frameNanos, moving) ?: NativeWindow.TIMESTAMP_AUTO
+            val previous = drawing?.takeIf { it.isActive }
+            ahead = previous
             drawing = launch(dispatcher) {
+                previous?.join()
                 try {
                     if (holdUntilFinal && held(snapshot)) return@launch
-                    when (renderer.render { encoder, texture ->
+                    when (renderer.render(showAt) { encoder, texture ->
                         renderSnapshot(encoder, texture, snapshot)
                     }) {
                         FrameResult.Drawn -> {
