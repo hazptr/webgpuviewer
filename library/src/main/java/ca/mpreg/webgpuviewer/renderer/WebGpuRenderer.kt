@@ -63,6 +63,14 @@ class WebGpuRenderer {
         var maxTextureDimension2D = 4096
             private set
 
+        /**
+         * Whether an 8-bit texture can be read through an sRGB view, so the sampler blends in linear light.
+         * Not in Compatibility mode, which is all some devices have, nor on PowerVR, whose driver may lose
+         * the device over textures made for it, as it does over some copies - see [Mipmap].
+         */
+        internal var srgbViews = false
+            private set
+
         /** What every draw's immediates fit in; several use all of it. */
         private const val IMMEDIATE_BYTES = 64
         private val mutex = Mutex()
@@ -87,6 +95,9 @@ class WebGpuRenderer {
 
         @Volatile
         private var lastUncapturedError: String? = null
+
+        /** Imagination's vendor id. */
+        private const val POWERVR = 0x1010
 
         /**
          * Called once, on whichever thread the driver reports it from, when the device is lost.
@@ -196,12 +207,12 @@ class WebGpuRenderer {
                     adapter =
                         instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
 
-                    val requiredFeatures =
-                        if (adapter.hasFeature(FeatureName.TimestampQuery)) {
-                            intArrayOf(FeatureName.TimestampQuery)
-                        } else {
-                            intArrayOf()
-                        }
+                    val info = runCatching { adapter.getInfo() }.getOrNull()
+
+                    val requiredFeatures = listOfNotNull(
+                        FeatureName.TimestampQuery,
+                        FeatureName.CoreFeaturesAndLimits.takeIf { info != null && info.vendorID != POWERVR },
+                    ).filter { adapter.hasFeature(it) }.toIntArray()
 
                     val adapterLimits = adapter.getLimits()
 
@@ -237,6 +248,7 @@ class WebGpuRenderer {
                             ),
                         )
                     )
+                    srgbViews = device.hasFeature(FeatureName.CoreFeaturesAndLimits)
                     val limits = device.getLimits()
                     maxTextureDimension2D = limits.maxTextureDimension2D
                     Log.i(
