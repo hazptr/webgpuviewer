@@ -80,11 +80,13 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ceil
@@ -164,6 +166,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         private const val TILES_PER_BATCH_FALLBACK = 1
         private const val MAX_TILES_PER_BATCH = 8
+
+        /** Longest a batch waits for a frame to run behind while [moving]: two at 60 Hz. */
+        private val MOVING_FRAME_WAIT = 33.milliseconds
 
         /** Image filter blocks one step makes before [blockCostNs] is known. */
         private const val BLOCKS_PER_STEP_FALLBACK = 2
@@ -450,6 +455,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     /** GPU time a batch aims at, in ns: by default half a 60 Hz frame. Any thread. */
     @Volatile
     var batchTargetNs = 0.5e9 / 60
+
+    /**
+     * Whether the view moves, so a late frame shows: the worker then cuts half a [batchTargetNs] per frame,
+     * right behind it, instead of batches back to back. Any thread.
+     */
+    @Volatile
+    internal var moving = false
+
+    /** What the worker holds a batch to right now. Sizes are still picked by the full [batchTargetNs]. */
+    private val batchBudgetNs: Double get() = if (moving) batchTargetNs / 2 else batchTargetNs
+
+    /** Signalled as each frame ends, for the worker to run behind. */
+    private val frameEnded = Channel<Unit>(Channel.CONFLATED)
 
     /**
      * The size grids are cut at from now on, chosen by [reconsiderTileSize] from measured cost.
@@ -771,7 +789,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         return if (cost <= 0.0) {
             BLOCKS_PER_STEP_FALLBACK
         } else {
-            (batchTargetNs / cost).toInt().coerceIn(1, MAX_BLOCKS_PER_STEP)
+            (batchBudgetNs / cost).toInt().coerceIn(1, MAX_BLOCKS_PER_STEP)
         }
     }
 
@@ -1457,6 +1475,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     /** The frame [newFrame] began is recorded: what it drew may be evicted. Render thread. */
     fun endFrame() {
         recording = false
+        frameEnded.trySend(Unit)
     }
 
     /**
@@ -2408,6 +2427,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         workerScope.launch {
             try {
                 while (true) {
+                    if (moving) {
+                        // A finger held still draws no frames, hence the timeout. Ahead of the wait for
+                        // the queue, or the first tile's time would include that frame's.
+                        frameEnded.tryReceive()
+                        withTimeoutOrNull(MOVING_FRAME_WAIT) { frameEnded.receive() }
+                    }
                     if (!timestampsSupported) {
                         try {
                             awaitPumped { device.queue.onSubmittedWorkDone() }
@@ -2423,7 +2448,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     var generated = 0
                     var visible = false
                     val measurements = ArrayList<Job>(MAX_TILES_PER_BATCH)
-                    while (generated < MAX_TILES_PER_BATCH && spentNs < batchTargetNs) {
+                    while (generated < MAX_TILES_PER_BATCH && spentNs < batchBudgetNs) {
                         val req = nextRequest() ?: break
                         try {
                             val started = System.nanoTime()
