@@ -35,6 +35,8 @@ import androidx.compose.ui.util.fastCoerceIn
 import ca.mpreg.webgpuviewer.closeTo
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
+import ca.mpreg.webgpuviewer.maxRefreshRate
+import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.waitForCleanUp
 import ca.mpreg.webgpuviewer.waitForDown
 import kotlinx.coroutines.delay
@@ -512,7 +514,8 @@ fun ImageViewerContinuous(
                 // Before init: the panel's HDR support gates the decode path, which can reach
                 // an image before the first frame.
                 attachHdrDisplay(view)
-                view.display?.refreshRate?.takeIf { it > 0f }?.let {
+                view.display?.maxRefreshRate()?.let {
+                    WebGpuRenderer.frameNanos = 1e9 / it
                     state.tiles.batchTargetNs = 0.5e9 / it
                 }
                 state.init(scope, surface, width, height)
