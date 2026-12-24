@@ -32,6 +32,7 @@ import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.util.fastCoerceIn
+import ca.mpreg.webgpuviewer.closeTo
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
 import ca.mpreg.webgpuviewer.waitForCleanUp
@@ -43,6 +44,8 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
+
+private const val HOME_SNAP_RANGE = 0.1f
 
 @Composable
 fun ImageViewerContinuous(
@@ -81,11 +84,15 @@ fun ImageViewerContinuous(
              * horizontal offset is centred, [originY] from its top, since the camera is. False
              * if the scale was already fine. Position interpolates on 1/scale so the anchor
              * holds.
+             * A scale near home goes to home.
              */
             fun snapScaleIntoBounds(originX: Float, originY: Float): Boolean {
                 val startScale = state.scale
-                val targetScale = startScale.fastCoerceIn(state.minScale, state.maxScale)
-                if (targetScale == startScale) return false
+                val home = state.homeScale
+                val nearHome = startScale.closeTo(home, home * HOME_SNAP_RANGE)
+                val targetScale = (if (nearHome) home else startScale)
+                    .fastCoerceIn(state.minScale, state.maxScale)
+                if (startScale.closeTo(targetScale)) return false
 
                 val diffEnd = 1f / targetScale - 1f / startScale
                 val startOffsetX = state.offsetX
@@ -337,6 +344,7 @@ fun ImageViewerContinuous(
                                     state.isScaleAnimating = false
                                     state.invalidate()
                                 }
+                                snapScaleIntoBounds(px, py)
                             }
                         } else if (!snapScaleIntoBounds(px, py)) {
                             // Only the pan overshot.
