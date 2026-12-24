@@ -328,6 +328,21 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     internal fun isOnScreen(page: ImagePage): Boolean = onScreenPages.any { it.covers(page) }
 
+    /** The pages either side of [onScreenPages], as of the last frame. Set after those. */
+    @Volatile
+    protected var nextPages: List<ImagePage> = emptyList()
+        set(value) {
+            val was = field
+            field = value
+            value.forEach { if (it !in was) it.cameWithinReach() }
+        }
+
+    protected open fun neighbours(): List<ImagePage> = listOfNotNull(getPage(-1), getPage(1))
+
+    /** Whether [page] is on screen or next to a page that is. */
+    internal fun isWithinReach(page: ImagePage): Boolean =
+        isOnScreen(page) || nextPages.any { it.covers(page) }
+
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
         this.renderer.init(scope, surface, width, height)
@@ -426,7 +441,11 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             // Drop the wake this frame's invalidate left, or going idle costs a spurious one.
             renderWake.tryReceive()
             // Hidden under the window. Uncovering invalidates, so the surface catches up then.
-            if (windowCovers()) continue
+            if (windowCovers()) {
+                // The next page may be a new one, to have ready for the turn.
+                nextPages = neighbours()
+                continue
+            }
             // Captured here, drawn on the GPU thread below - see this function's doc.
             val snapshot = captureRenderState() ?: continue
             val moving = isMoving(snapshot)
@@ -545,6 +564,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     protected open fun captureRenderState(): Any? {
         val currentPage = getPage(0) ?: run {
             onScreenPages = emptyList()
+            nextPages = emptyList()
             return EmptySnapshot
         }
         val offset = pageOffset
@@ -558,6 +578,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         // Only prewarms while at rest - see renderSnapshot - so a turn in flight needs no lookup.
         val nextPage = if (offset == 0f) getPage(1) else null
         onScreenPages = listOfNotNull(currentPage, adjacentPage)
+        nextPages = neighbours()
         return RenderSnapshot(
             currentPage, adjacentPage, nextPage, offset, transition, firstPos, currentPos
         )
@@ -672,6 +693,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     fun cleanup() {
         animationJob?.cancel()
         onScreenPages = emptyList()
+        nextPages = emptyList()
         // Held by an object that outlives this state, so it has to be dropped by hand - but only
         // if it is still ours: a replacement viewer inits before the one it replaces cleans up.
         if (Hdr.requestFrame === invalidateCallback) Hdr.requestFrame = null

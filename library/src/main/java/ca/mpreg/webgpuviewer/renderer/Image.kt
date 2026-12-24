@@ -118,6 +118,9 @@ class Image private constructor(
     internal var hdrFit: HdrFit? = null
         private set
 
+    /** Bytes a pixel takes in what [update] and [twin] are given. */
+    internal val sourcePixelBytes: Int get() = if (isHdr || hdrFit != null) 8 else 4
+
     internal class HdrFit(val peak: Float, val target: Float)
 
     companion object {
