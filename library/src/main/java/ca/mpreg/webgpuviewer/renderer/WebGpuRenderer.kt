@@ -37,6 +37,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -98,6 +99,17 @@ class WebGpuRenderer {
 
         /** Imagination's vendor id. */
         private const val POWERVR = 0x1010
+
+        private var adapterName = ""
+
+        /** What the system has free and this process uses, as drivers report other failures as out-of-memory too. */
+        private fun memory(): String = try {
+            val free = File("/proc/meminfo").readLines().first { it.startsWith("MemAvailable") }
+            val used = File("/proc/self/status").readLines().filter { it.startsWith("VmSize") || it.startsWith("VmRSS") }
+            (used + free).joinToString { it.replace(Regex("\\s+"), " ") }
+        } catch (_: Throwable) {
+            "memory unknown"
+        }
 
         /**
          * Called once, on whichever thread the driver reports it from, when the device is lost.
@@ -208,6 +220,7 @@ class WebGpuRenderer {
                         instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
 
                     val info = runCatching { adapter.getInfo() }.getOrNull()
+                    adapterName = info?.let { "${it.vendor} ${it.device} ${it.description}".trim() } ?: "GPU unknown"
 
                     val requiredFeatures = listOfNotNull(
                         FeatureName.TimestampQuery,
@@ -223,9 +236,10 @@ class WebGpuRenderer {
                                 if (first) {
                                     deviceLostDetail = " (reason=$reason: $message" +
                                             (lastUncapturedError?.let { "; last error: $it" }
-                                                ?: "") + ")"
+                                                ?: "") + "; $adapterName"
                                 }
                                 deviceLost = true
+                                if (first) deviceLostDetail += "; ${memory()})"
                                 Log.e(
                                     "WebGpuRenderer",
                                     "WebGPU device lost reason=$reason: $message device=$lost"
