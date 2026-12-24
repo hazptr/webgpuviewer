@@ -428,6 +428,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             if (windowCovers()) continue
             // Captured here, drawn on the GPU thread below - see this function's doc.
             val snapshot = captureRenderState() ?: continue
+            tiles.moving = isMoving(snapshot)
             drawing = launch(dispatcher) {
                 try {
                     if (holdUntilFinal && held(snapshot)) return@launch
