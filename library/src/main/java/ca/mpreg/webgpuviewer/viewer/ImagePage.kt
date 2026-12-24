@@ -1038,6 +1038,8 @@ open class ImagePage {
          */
         override val currentImage: Image? get() = snapshot
 
+        override val isComposed: Boolean get() = true
+
         /**
          * Bumped per landed capture. Separate from the snapshot's: a resize restarts that from zero, and a version
          * going backwards could match a stale transition cache entry.
@@ -1290,6 +1292,9 @@ open class ImagePage {
             left?.cameOnScreen()
             right?.cameOnScreen()
         }
+
+        override val isComposed: Boolean
+            get() = left?.isComposed == true || right?.isComposed == true
 
         override fun cameWithinReach() {
             left?.cameWithinReach()
@@ -1850,6 +1855,9 @@ open class ImagePage {
     internal open fun cameOnScreen() {
         onInvalidate?.invoke()
     }
+
+    /** Whether any of it is composed, and so may be drawn by the window rather than the viewer. */
+    internal open val isComposed: Boolean get() = false
 
     /** Called as this page becomes the one before or after those drawn. */
     internal open fun cameWithinReach() {}

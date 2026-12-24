@@ -28,6 +28,7 @@ import ca.mpreg.webgpuviewer.filter.FullscreenFilterChain
 import ca.mpreg.webgpuviewer.filter.Lut3d
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
+import ca.mpreg.webgpuviewer.renderer.NativeWindow
 import ca.mpreg.webgpuviewer.renderer.ImageFilter
 import ca.mpreg.webgpuviewer.renderer.Sampler
 import ca.mpreg.webgpuviewer.renderer.TileRenderer
@@ -417,6 +418,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     /**
      * Draw at most one frame per display frame, for as long as anything is [dirty].
      *
+     * While scrolling or turning, the next frame is captured while the last still draws, and where the
+     * platform allows, frames show a display frame later than they could ([FramePacer]): a slow frame eats
+     * into that spare one instead of holding the page still and then jumping.
+     *
      * A frame loop, not a pass per invalidate: a fling step, a fade step, a decode and the tile
      * worker all land in one frame. [renderWake] carries no count, so a draw clearing [dirty]
      * doesn't leave that frame's remaining invalidates to wait out a frame each.
@@ -427,12 +432,17 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
      */
     suspend fun collect() = coroutineScope {
         val frameClock = currentCoroutineContext()[MonotonicFrameClock]
+        val pacer = FramePacer.create()
         var drawing: Job? = null
+        // The frame before [drawing], while that waits for it.
+        var ahead: Job? = null
+        var mayDrawAhead = false
         while (true) {
+            pacer?.request()
             // Paced either way: called without a clock, the loop would spin on whatever is dirty.
-            if (frameClock != null) frameClock.withFrameNanos { } else delay(8)
+            val frameNanos = frameClock?.withFrameNanos { it } ?: run { delay(8); 0L }
             // Still drawing: leave [dirty] set for the next frame.
-            if (drawing?.isActive == true) continue
+            if (drawing?.isActive == true && (!mayDrawAhead || ahead?.isActive == true)) continue
             // Anything invalidating from here belongs to the next frame.
             if (!dirty.getAndSet(false)) {
                 renderWake.receive()
@@ -451,10 +461,23 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             val moving = isMoving(snapshot)
             tiles.moving = moving
             Uploads.moving = moving
+            val holdsPosition = moving && holdsPosition(snapshot)
+            val showAt = pacer?.showAt(
+                frameNanos,
+                // A run goes on through frames that don't, for even steps.
+                moving = holdsPosition || moving && pacer.pacing,
+                handover = onScreenPages.any { it.isComposed },
+            ) ?: NativeWindow.TIMESTAMP_AUTO
+            // Without a pacer frames show as they come, and one drawn ahead still keeps a slow one from
+            // costing the next its turn.
+            mayDrawAhead = holdsPosition && pacer?.pacing != false
+            val previous = drawing?.takeIf { it.isActive }
+            ahead = previous
             drawing = launch(dispatcher) {
+                previous?.join()
                 try {
                     if (holdUntilFinal && held(snapshot)) return@launch
-                    when (renderer.render { encoder, texture ->
+                    when (renderer.render(showAt) { encoder, texture ->
                         renderSnapshot(encoder, texture, snapshot)
                     }) {
                         FrameResult.Drawn -> {
@@ -527,6 +550,15 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         if (stage != Stage.Final && stage == shown) return true
         shown = stage
         return false
+    }
+
+    /**
+     * Whether [snapshot] says where its pages are. If not they draw where they are by then, and a frame
+     * captured ahead would show at the time meant for an earlier position.
+     */
+    protected open fun holdsPosition(snapshot: Any): Boolean {
+        val s = snapshot as? RenderSnapshot ?: return false
+        return s.offset != 0f && s.currentPage.animationJob?.isActive != true
     }
 
     /** Whether [snapshot] moves, so [holdUntilFinal] paints it live. Unknown snapshots don't. */

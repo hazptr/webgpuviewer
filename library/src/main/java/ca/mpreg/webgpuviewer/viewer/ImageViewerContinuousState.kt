@@ -229,6 +229,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
     override fun neighbours(): List<ImagePage> =
         listOfNotNull(getPage(-pagesAbove - 1), getPage(pagesBelow + 1))
 
+    // The camera is captured; pages have no position of their own here.
+    override fun holdsPosition(snapshot: Any): Boolean = true
+
     /**
      * Pages the last frame reached below and above the current one. How many the viewport shows
      * depends on the zoom, so a decode window must follow this rather than a fixed count.
