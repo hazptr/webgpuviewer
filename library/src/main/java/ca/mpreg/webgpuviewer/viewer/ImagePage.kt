@@ -53,6 +53,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -368,11 +369,19 @@ open class ImagePage {
         // Bumped by each [animate], so a loop it replaced can't swap or keep a back image.
         private var animationGeneration = 0
 
-        // Wakes an animation paused off screen.
+        // Wakes an animation waiting to be near the screen, or on it.
         private val shown = Channel<Unit>(Channel.CONFLATED)
 
+        @Volatile
+        private var cameOnScreenAt = 0L
+
         override fun cameOnScreen() {
+            cameOnScreenAt = SystemClock.uptimeMillis()
             super.cameOnScreen()
+            shown.trySend(Unit)
+        }
+
+        override fun cameWithinReach() {
             shown.trySend(Unit)
         }
 
@@ -432,7 +441,7 @@ open class ImagePage {
          *
          * Two images take turns: the next frame uploads into the hidden one while the other
          * shows, so a frame is never seen half-written and swaps in on time. Holds its frame
-         * while off screen.
+         * while off screen, with the next one uploaded if the page is next to one on screen.
          */
         @Synchronized
         fun animate(
@@ -494,19 +503,18 @@ open class ImagePage {
         ) {
             var front = image ?: return
             var back: Image? = null
+            val changes = FrameChanges(front.width, front.height, front.sourcePixelBytes)
             var shownAt = SystemClock.uptimeMillis()
             var showFor = firstDuration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
 
             while (true) {
-                if (!isOnScreen) {
-                    while (!isOnScreen) shown.receive()
-                    shownAt = SystemClock.uptimeMillis()
-                }
-
+                // Prepared a page ahead, so arriving on screen costs no decode or upload. No further: it
+                // takes a second image.
+                while (parent?.isWithinReach(this) != true) shown.receive()
                 val frame = next() ?: return
                 val duration = frame.duration.coerceAtLeast(MIN_FRAME_MILLIS).toLong()
-                val due = shownAt + showFor
                 try {
+                    val changed = withContext(Dispatchers.Default) { changes.next(frame.pixels) }
                     // Late frames still show, as soon as they're ready: a decode slower than the
                     // frame rate would never catch up by skipping.
                     val target = back
@@ -522,13 +530,17 @@ open class ImagePage {
                             return
                         }
                         back = made
-                    } else if (!target.update(frame.pixels)) {
+                    } else if (!changed.isEmpty && !target.update(frame.pixels, changed)) {
                         return
                     }
                 } finally {
                     frame.close()
                 }
 
+                while (!isOnScreen) shown.receive()
+                // It may have arrived while this frame was prepared.
+                shownAt = maxOf(shownAt, cameOnScreenAt)
+                val due = shownAt + showFor
                 val wait = due - SystemClock.uptimeMillis()
                 if (wait > 0) delay(wait)
 
@@ -1279,6 +1291,11 @@ open class ImagePage {
             right?.cameOnScreen()
         }
 
+        override fun cameWithinReach() {
+            left?.cameWithinReach()
+            right?.cameWithinReach()
+        }
+
         /** True when either side paints itself rather than blitting a decoded image. */
         private val hasRenderSide: Boolean
             get() = left is Render || right is Render
@@ -1833,6 +1850,9 @@ open class ImagePage {
     internal open fun cameOnScreen() {
         onInvalidate?.invoke()
     }
+
+    /** Called as this page becomes the one before or after those drawn. */
+    internal open fun cameWithinReach() {}
 
     internal open fun attach(
         parent: ImageViewerState, scope: CoroutineScope?, onInvalidate: () -> Unit
