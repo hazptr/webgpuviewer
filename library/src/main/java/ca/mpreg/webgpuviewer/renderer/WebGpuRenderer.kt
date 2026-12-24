@@ -37,6 +37,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -65,7 +66,8 @@ class WebGpuRenderer {
 
         /**
          * Whether an 8-bit texture can be read through an sRGB view, so the sampler blends in linear light.
-         * Not in Compatibility mode, which is all some devices have.
+         * Not in Compatibility mode, which is all some devices have, nor on PowerVR, whose driver may lose
+         * the device over textures made for it, as it does over some copies - see [Mipmap].
          */
         internal var srgbViews = false
             private set
@@ -94,6 +96,20 @@ class WebGpuRenderer {
 
         @Volatile
         private var lastUncapturedError: String? = null
+
+        /** Imagination's vendor id. */
+        private const val POWERVR = 0x1010
+
+        private var adapterName = ""
+
+        /** What the system has free and this process uses, as drivers report other failures as out-of-memory too. */
+        private fun memory(): String = try {
+            val free = File("/proc/meminfo").readLines().first { it.startsWith("MemAvailable") }
+            val used = File("/proc/self/status").readLines().filter { it.startsWith("VmSize") || it.startsWith("VmRSS") }
+            (used + free).joinToString { it.replace(Regex("\\s+"), " ") }
+        } catch (_: Exception) {
+            "memory unknown"
+        }
 
         /**
          * Called once, on whichever thread the driver reports it from, when the device is lost.
@@ -203,8 +219,12 @@ class WebGpuRenderer {
                     adapter =
                         instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
 
-                    val requiredFeatures = intArrayOf(
-                        FeatureName.TimestampQuery, FeatureName.CoreFeaturesAndLimits
+                    val info = adapter.getInfo()
+                    adapterName = "${info.vendor} ${info.device} ${info.description}".trim()
+
+                    val requiredFeatures = listOfNotNull(
+                        FeatureName.TimestampQuery,
+                        FeatureName.CoreFeaturesAndLimits.takeIf { info.vendorID != POWERVR },
                     ).filter { adapter.hasFeature(it) }.toIntArray()
 
                     val adapterLimits = adapter.getLimits()
@@ -216,7 +236,7 @@ class WebGpuRenderer {
                                 if (first) {
                                     deviceLostDetail = " (reason=$reason: $message" +
                                             (lastUncapturedError?.let { "; last error: $it" }
-                                                ?: "") + ")"
+                                                ?: "") + "; $adapterName; ${memory()})"
                                 }
                                 deviceLost = true
                                 Log.e(
