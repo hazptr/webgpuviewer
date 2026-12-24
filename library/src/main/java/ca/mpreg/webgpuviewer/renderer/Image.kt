@@ -732,7 +732,7 @@ class Image private constructor(
      * One physical tile, already placed for a single draw call - see [prepareTilesForRender].
      * [read] is the texels its reads clamp to, in tile texels: left, top, right, bottom. Reads
      * past its far edges take [right], [down] and [corner]; at the level's edge, the tile itself,
-     * never read there.
+     * never read there. [srgbView] is [Mipmap.srgbView].
      */
     class TileForDraw(
         val texture: GPUTexture,
@@ -742,6 +742,7 @@ class Image private constructor(
         val right: GPUTextureView,
         val down: GPUTextureView,
         val corner: GPUTextureView,
+        val srgbView: GPUTextureView?,
     )
 
     /**
@@ -835,6 +836,7 @@ class Image private constructor(
                 if (hasRight) mipmap.target(column + 1, row).second else tile.view,
                 if (hasDown) mipmap.target(column, row + 1).second else tile.view,
                 if (hasRight && hasDown) mipmap.target(column + 1, row + 1).second else tile.view,
+                mipmap.srgbView(column, row),
             )
         }
     }

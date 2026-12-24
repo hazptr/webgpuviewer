@@ -4,6 +4,7 @@ import android.graphics.RectF
 import androidx.webgpu.BlendFactor
 import androidx.webgpu.BlendOperation
 import androidx.webgpu.CompareFunction
+import androidx.webgpu.FilterMode
 import androidx.webgpu.GPUBindGroupDescriptor
 import androidx.webgpu.GPUBindGroupEntry
 import androidx.webgpu.GPUBlendComponent
@@ -16,11 +17,13 @@ import androidx.webgpu.GPUPrimitiveState
 import androidx.webgpu.GPURenderPassEncoder
 import androidx.webgpu.GPURenderPipeline
 import androidx.webgpu.GPURenderPipelineDescriptor
+import androidx.webgpu.GPUSamplerDescriptor
 import androidx.webgpu.GPUShaderModule
 import androidx.webgpu.GPUShaderModuleDescriptor
 import androidx.webgpu.GPUShaderSourceWGSL
 import androidx.webgpu.GPUStencilFaceState
 import androidx.webgpu.GPUTexture
+import androidx.webgpu.GPUTextureView
 import androidx.webgpu.GPUVertexState
 import androidx.webgpu.OptionalBool
 import androidx.webgpu.PrimitiveTopology.Companion.TriangleList
@@ -40,6 +43,8 @@ import ca.mpreg.webgpuviewer.renderer.RenderPage.variantFor
 import ca.mpreg.webgpuviewer.viewer.ImagePage
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Draws a single image into a render pass. Every path that draws a page's live content comes
@@ -52,9 +57,9 @@ import java.nio.ByteOrder
  *    filter minifying, unless [TileRenderer]'s samplers say otherwise. Sharp and expensive, so
  *    bound to a fixed 2x2-tile window - safe only because its one caller, [TileRenderer]'s tile
  *    generation, always targets a single tile-sized destination.
- *  - [renderFast] - one bilinear tap per pixel, also linear-light via a cheap gamma-2.2
- *    approximation (so a [TileRenderer] tile popping in over it never shows a brightness seam,
- *    close enough that the curve mismatch isn't visible) unless called with `linear = false`,
+ *  - [renderFast] - one bilinear tap per pixel, also in linear light (so a [TileRenderer] tile
+ *    popping in over it never shows a brightness seam) unless the device can't sample that way, see
+ *    [drawTile], or unless called with `linear = false`,
  *    which skips the sRGB<->linear round trip for [ImagePage.ImageSingle.highQuality] false content where
  *    that correctness isn't worth the cost. Draws every tile the viewport overlaps separately,
  *    so the viewport can be any size or position without a window falling short.
@@ -114,21 +119,62 @@ object RenderPage {
     private fun tileHeader(lut: Boolean) =
         TILE_HEADER + if (lut) Lut3dTexture.wgsl(0, 2) else NO_LUT
 
+    private fun filteredHeader(lut: Boolean) =
+        FILTERED_HEADER + if (lut) Lut3dTexture.wgsl(0, 2) else NO_LUT
+
+    /** How [drawTile] resolves a tile: in [linear] light or not, for a pass with [depthStencil]'s attachment. */
+    internal class TileVariant(val linear: Boolean, val depthStencil: GPUDepthStencilState?) {
+        /** Reads all four texels itself, from the tiles next to this one where it must. */
+        val fourReads = Variant { format, lut ->
+            buildPipeline(
+                tileHeader(lut) + TILE_VS_MAIN + if (linear) TILE_SAMPLER_FS else TILE_PLAIN_FS,
+                format, depthStencil,
+            )
+        }
+
+        /** The texture unit's own blend: linear light if it reads an sRGB view, whose colours come decoded. */
+        val oneRead = Variant { format, lut ->
+            buildPipeline(
+                filteredHeader(lut) + if (linear) FILTERED_LINEAR_FS else FILTERED_PLAIN_FS,
+                format, depthStencil,
+            )
+        }
+
+        /** As this, without linear light. */
+        val plain: TileVariant by lazy { if (linear) TileVariant(false, depthStencil) else this }
+    }
+
     // Every caller of renderFast is inside ImageViewerState/ImageViewerContinuousState's own
     // render pass, which always attaches TileRenderer's stencil buffer (see [stencilViewFor]) -
-    // so samplerVariant's pipeline can carry the stencil test directly, skipping a pixel
+    // so these pipelines can carry the stencil test directly, skipping a pixel
     // TileRenderer's blit already wrote (stencil == 1) instead of shading it a second time.
-    private val samplerVariant = Variant { format, lut ->
-        buildPipeline(
-            tileHeader(lut) + TILE_VS_MAIN + TILE_SAMPLER_FS, format,
-            depthStencil = GPUDepthStencilState(
-                format = TextureFormat.Stencil8,
-                depthWriteEnabled = OptionalBool.False,
-                depthCompare = CompareFunction.Always,
-                stencilFront = GPUStencilFaceState(compare = CompareFunction.NotEqual),
-                stencilBack = GPUStencilFaceState(compare = CompareFunction.NotEqual),
-                stencilReadMask = 0xFF,
-            )
+    private val uncoveredOnly = GPUDepthStencilState(
+        format = TextureFormat.Stencil8,
+        depthWriteEnabled = OptionalBool.False,
+        depthCompare = CompareFunction.Always,
+        stencilFront = GPUStencilFaceState(compare = CompareFunction.NotEqual),
+        stencilBack = GPUStencilFaceState(compare = CompareFunction.NotEqual),
+        stencilReadMask = 0xFF,
+    )
+
+    // A no-op stencil state (always passes, never writes), purely to be valid in that same pass.
+    private val noStencilTest = GPUDepthStencilState(
+        format = TextureFormat.Stencil8,
+        depthWriteEnabled = OptionalBool.False,
+        depthCompare = CompareFunction.Always,
+    )
+
+    private val samplerVariant = TileVariant(linear = true, uncoveredOnly)
+    private val plainVariantMasked = TileVariant(linear = false, noStencilTest)
+
+    // Stencil-free, for Transition's cache-seed pass, which has no stencil attachment: it fills once,
+    // then tiles blit on top in later passes via ordinary blending.
+    private val samplerVariantUnmasked = TileVariant(linear = true, null)
+    private val plainVariant = TileVariant(linear = false, null)
+
+    private val tileSampler by lazy {
+        device.createSampler(
+            GPUSamplerDescriptor(magFilter = FilterMode.Linear, minFilter = FilterMode.Linear)
         )
     }
 
@@ -153,33 +199,6 @@ object RenderPage {
     /** Uncached, for [Sampler.validate]. Render thread. */
     internal fun buildResolve(sampler: Sampler) {
         buildResolve(sampler, TextureFormat.RGBA8Unorm).close()
-    }
-
-    // As samplerVariant, but stencil-free - Transition's cache-seed pass has none, and doesn't
-    // need one: it fills once, then tiles blit on top in later passes via ordinary blending.
-    private val samplerVariantUnmasked = Variant { format, lut ->
-        buildPipeline(tileHeader(lut) + TILE_VS_MAIN + TILE_SAMPLER_FS, format)
-    }
-
-    // Used by Transition's cache seed for non-highQuality pages, whose pass has no stencil
-    // attachment at all - must stay stencil-free. See [plainVariantMasked] for the
-    // stencil-pass-compatible twin ImageViewerState/Continuous use instead.
-    private val plainVariant = Variant { format, lut ->
-        buildPipeline(tileHeader(lut) + TILE_VS_MAIN + TILE_PLAIN_FS, format)
-    }
-
-    // As plainVariant, but declares a no-op stencil state (always passes, never writes) purely so
-    // it's valid to use within ImageViewerState/Continuous's stencil-attached pass alongside
-    // samplerVariant/renderBackground's pipelines - it doesn't itself participate in masking.
-    private val plainVariantMasked = Variant { format, lut ->
-        buildPipeline(
-            tileHeader(lut) + TILE_VS_MAIN + TILE_PLAIN_FS, format,
-            depthStencil = GPUDepthStencilState(
-                format = TextureFormat.Stencil8,
-                depthWriteEnabled = OptionalBool.False,
-                depthCompare = CompareFunction.Always,
-            )
-        )
     }
 
     private fun buildPipeline(
@@ -571,6 +590,83 @@ fn fs_main(in: TileVertexOutput) -> @location(0) vec4<f32> {
 """
 
     /**
+     * Bindings and vertex stage of the one-read shaders. As [TILE_HEADER], but [src_rect] and [read_rect]
+     * are in texture coordinates, the latter the texel centres the read clamps to, inclusive.
+     */
+    private const val FILTERED_HEADER = """
+struct TileUniforms {
+    dst_rect: vec4<f32>,
+    src_rect: vec4<f32>,
+    content: vec2<f32>,
+    dst_size: vec2<f32>,
+    read_rect: vec4<f32>,
+}
+
+var<immediate> transform: TileUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(4) var src_sampler: sampler;
+
+struct TileVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> TileVertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0)
+    );
+
+    let corner = corners[vertex_index];
+    let pixel_pos = mix(transform.dst_rect.xy, transform.dst_rect.zw, corner);
+
+    var out: TileVertexOutput;
+    out.position = vec4<f32>(
+        (pixel_pos.x / transform.dst_size.x) * 2.0 - 1.0,
+        1.0 - (pixel_pos.y / transform.dst_size.y) * 2.0,
+        0.0, 1.0
+    );
+    out.uv = mix(transform.src_rect.xy, transform.src_rect.zw, corner);
+    return out;
+}
+
+fn read(uv: vec2<f32>) -> vec4<f32> {
+    let at = clamp(uv, transform.read_rect.xy, transform.read_rect.zw);
+    return textureSampleLevel(src_tex, src_sampler, at, 0.0);
+}
+"""
+
+    private const val FILTERED_PLAIN_FS = """
+@fragment
+fn fs_main(in: TileVertexOutput) -> @location(0) vec4<f32> {
+    let col = read(in.uv);
+    return vec4<f32>(apply_lut(col.rgb) * col.a, col.a);
+}
+"""
+
+    /** The sRGB curve through square roots, a fraction of a [pow]'s cost and within half an 8-bit step. */
+    private const val FILTERED_LINEAR_FS = """
+fn encode(c: vec3<f32>) -> vec3<f32> {
+    let s1 = sqrt(c);
+    let s2 = sqrt(s1);
+    let s3 = sqrt(s2);
+    let curve = 0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3;
+    return select(curve, 12.92 * c, c < vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs_main(in: TileVertexOutput) -> @location(0) vec4<f32> {
+    let col = read(in.uv);
+    return vec4<f32>(apply_lut(encode(col.rgb)) * col.a, col.a);
+}
+"""
+
+    /**
      * [Sampler] host for the window, with [HEADER]'s `load`: the bounds over its image texels,
      * padding excluded, and a fragment stage drawing `resolve`'s colour premultiplied.
      */
@@ -615,8 +711,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         draw(pass, dst, res, filtered.pipeline(res.scale < 1f, dst.format))
     }
 
-    /** Picks one of the 4 tile pipelines - shared by [renderFast] and [ImagePage.ImageSingle.renderPage]. */
-    internal fun variantFor(linear: Boolean, masked: Boolean): Variant = when {
+    /** Picks one of the 4 tile variants - shared by [renderFast] and [ImagePage.ImageSingle.renderPage]. */
+    internal fun variantFor(linear: Boolean, masked: Boolean): TileVariant = when {
         linear && masked -> samplerVariant
         linear -> samplerVariantUnmasked
         masked -> plainVariantMasked
@@ -655,7 +751,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         x: Float,
         y: Float,
         scale: Float,
-        variant: Variant,
+        variant: TileVariant,
         src: RectF? = null,
         filtered: ImageFilterChain.Regions? = null,
     ) {
@@ -708,43 +804,146 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         pass.draw(6)
     }
 
+    /**
+     * Draws [tile], its texture unit doing the filtering: four reads and a power curve per pixel kept a weak
+     * GPU busy for longer than a frame. Only the last texel at an edge shared with the next tile takes
+     * [drawFourReads], for that tile's half of it.
+     */
     internal fun drawTile(
         pass: GPURenderPassEncoder,
         dst: GPUTexture,
         tile: Image.TileForDraw,
-        variant: Variant,
+        variant: TileVariant,
+        useLut: Boolean,
+    ) {
+        // Without linear light in hardware, plain throughout: the difference is small, the four reads' cost isn't.
+        val variant = if (WebGpuRenderer.srgbViews || tile.texture.format != TextureFormat.RGBA8Unorm) {
+            variant
+        } else {
+            variant.plain
+        }
+        val view = if (variant.linear) tile.srgbView else tile.view
+        if (view == null) {
+            drawFourReads(pass, dst, tile, tile.placement, variant, useLut)
+            return
+        }
+
+        val p = tile.placement
+        val right = p.srcLeft + p.srcWidth
+        val bottom = p.srcTop + p.srcHeight
+        // A read limit past the content reaches the next tile's texels, from half a texel before the edge.
+        val innerRight = if (tile.read[2] > p.contentWidth) min(right, p.contentWidth - 0.5f) else right
+        val innerBottom = if (tile.read[3] > p.contentHeight) min(bottom, p.contentHeight - 0.5f) else bottom
+        if (innerRight > p.srcLeft && innerBottom > p.srcTop) {
+            drawOneRead(
+                pass, dst, tile, p.part(p.srcLeft, p.srcTop, innerRight, innerBottom),
+                variant, view, useLut,
+            )
+        }
+        if (innerRight < right) {
+            val left = max(innerRight, p.srcLeft)
+            drawFourReads(pass, dst, tile, p.part(left, p.srcTop, right, bottom), variant, useLut)
+        }
+        if (innerBottom < bottom && innerRight > p.srcLeft) {
+            val top = max(innerBottom, p.srcTop)
+            drawFourReads(pass, dst, tile, p.part(p.srcLeft, top, innerRight, bottom), variant, useLut)
+        }
+    }
+
+    /** The part of this placement showing texels [left], [top] to [right], [bottom], in place. */
+    private fun Image.Placement.part(left: Float, top: Float, right: Float, bottom: Float): Image.Placement {
+        val sx = dstWidth / srcWidth
+        val sy = dstHeight / srcHeight
+        return Image.Placement(
+            dstLeft + sx * (left - srcLeft), dstTop + sy * (top - srcTop),
+            sx * (right - left), sy * (bottom - top),
+            left, top, right - left, bottom - top,
+            contentWidth, contentHeight,
+        )
+    }
+
+    private fun drawOneRead(
+        pass: GPURenderPassEncoder,
+        dst: GPUTexture,
+        tile: Image.TileForDraw,
+        placement: Image.Placement,
+        variant: TileVariant,
+        view: GPUTextureView,
+        useLut: Boolean,
+    ) {
+        val lut = if (useLut) lut else null
+        // The texture's size, padding and all: that is what coordinates are fractions of.
+        val w = tile.texture.width.toFloat()
+        val h = tile.texture.height.toFloat()
+        val byteBuffer = tileBytes.get()
+        byteBuffer.clear()
+        putPlacement(
+            byteBuffer,
+            Image.Placement(
+                placement.dstLeft, placement.dstTop, placement.dstWidth, placement.dstHeight,
+                placement.srcLeft / w, placement.srcTop / h, placement.srcWidth / w, placement.srcHeight / h,
+                placement.contentWidth, placement.contentHeight,
+            ),
+            dst,
+        )
+        byteBuffer.putFloat((tile.read[0] + 0.5f) / w)
+        byteBuffer.putFloat((tile.read[1] + 0.5f) / h)
+        byteBuffer.putFloat((min(tile.read[2], placement.contentWidth) - 0.5f) / w)
+        byteBuffer.putFloat((min(tile.read[3], placement.contentHeight) - 0.5f) / h)
+        byteBuffer.flip()
+        val entries = arrayOf(
+            GPUBindGroupEntry(1, textureView = view),
+            GPUBindGroupEntry(4, sampler = tileSampler),
+        )
+        drawBound(pass, byteBuffer, variant.oneRead.pipeline(dst.format, lut != null), entries, lut)
+    }
+
+    private fun drawFourReads(
+        pass: GPURenderPassEncoder,
+        dst: GPUTexture,
+        tile: Image.TileForDraw,
+        placement: Image.Placement,
+        variant: TileVariant,
         useLut: Boolean,
     ) {
         val lut = if (useLut) lut else null
         val byteBuffer = tileBytes.get()
         byteBuffer.clear()
-        putPlacement(byteBuffer, tile.placement, dst)
+        putPlacement(byteBuffer, placement, dst)
         tile.read.forEach { byteBuffer.putFloat(it) }
         byteBuffer.flip()
-
-        val pipeline = variant.pipeline(dst.format, lut != null)
-        pass.setPipeline(pipeline)
-        pass.setImmediates(0, byteBuffer)
-        // samplerVariant's stencil test reads against 1 - see [TileRenderer.blitPipelineStencilWrite],
-        // the only thing that ever writes this attachment.
-        if (variant === samplerVariant) pass.setStencilReference(1)
-        val tiles = arrayOf(
+        val entries = arrayOf(
             GPUBindGroupEntry(1, textureView = tile.view),
             GPUBindGroupEntry(4, textureView = tile.right),
             GPUBindGroupEntry(5, textureView = tile.down),
             GPUBindGroupEntry(6, textureView = tile.corner),
         )
-        val entries = if (lut == null) {
-            tiles
+        drawBound(pass, byteBuffer, variant.fourReads.pipeline(dst.format, lut != null), entries, lut)
+    }
+
+    private fun drawBound(
+        pass: GPURenderPassEncoder,
+        immediates: ByteBuffer,
+        pipeline: GPURenderPipeline,
+        entries: Array<GPUBindGroupEntry>,
+        lut: Lut3dTexture?,
+    ) {
+        pass.setPipeline(pipeline)
+        pass.setImmediates(0, immediates)
+        // [uncoveredOnly] tests against 1 - see [TileRenderer.blitPipelineStencilWrite], the only thing
+        // that ever writes this attachment. Pipelines without the test ignore it.
+        pass.setStencilReference(1)
+        val all = if (lut == null) {
+            entries
         } else {
-            tiles + arrayOf(
+            entries + arrayOf(
                 GPUBindGroupEntry(2, textureView = lut.view!!),
                 GPUBindGroupEntry(3, sampler = lut.sampler),
             )
         }
         pass.setTransientBindGroup(
             0, device.createBindGroup(
-                GPUBindGroupDescriptor(layout = pipeline.groupLayout(), entries = entries)
+                GPUBindGroupDescriptor(layout = pipeline.groupLayout(), entries = all)
             )
         )
         pass.draw(6)
