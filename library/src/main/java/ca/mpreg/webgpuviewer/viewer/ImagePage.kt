@@ -14,6 +14,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.webgpu.GPUColor
@@ -974,6 +976,15 @@ open class ImagePage {
         /** What the viewer letterboxes and fades toward around a page smaller than the screen. */
         override val backgroundColor: Int? = background
 
+        /**
+         * The part of the page its content draws in, in page pixels; the rest is background. Null is the whole
+         * page, and an empty rect holds the capture until the content has been laid out.
+         *
+         * A continuous viewer then captures and uploads only this part, e.g. a spinner in a viewport-sized slot.
+         */
+        @Volatile
+        var contentBounds: IntRect? = null
+
         /** The content redraws whenever it recomposes, so a tile grid would only ever churn. */
         override var highQuality: Boolean = false
 
@@ -1033,19 +1044,26 @@ open class ImagePage {
         override val isDecoded: Boolean get() = true
 
         /**
-         * Takes [pixels] ([size] RGBA8 off the live overlay) as the image drawn while moving.
+         * Takes [pixels] ([size] RGBA8 off the live overlay, from [origin] on the page) as the image drawn
+         * while moving.
          *
-         * Updates in place when the size matches; otherwise a new image, the old one freed on the render thread
+         * Updates in place when the size and place match; otherwise a new image, the old one freed on the render thread
          * behind frames still sampling it. If cleaned up meanwhile, whatever this made is freed instead.
          */
-        internal suspend fun capture(pixels: ByteBuffer, size: IntSize) = captureLock.withLock {
+        internal suspend fun capture(
+            pixels: ByteBuffer,
+            size: IntSize,
+            origin: IntOffset = IntOffset.Zero,
+        ) = captureLock.withLock {
             if (destroyed || size.width <= 0 || size.height <= 0) return@withLock
             // Gone with the surface, it took every texture with it: an upload now would write
             // into freed memory, which segfaults rather than throwing.
             if (!WebGpuRenderer.isAvailable) return@withLock
 
             val existing = snapshot
-            if (existing != null && existing.width == size.width && existing.height == size.height) {
+            if (existing != null && existing.width == size.width && existing.height == size.height &&
+                existing.pageOrigin == origin
+            ) {
                 // False once cleanup has freed it part way.
                 if (existing.update(pixels)) {
                     captures.incrementAndGet()
@@ -1063,6 +1081,7 @@ open class ImagePage {
             }
             backgroundColor?.let { image.backgroundColor = it }
             image.useImageLut = false
+            image.pageOrigin = origin
             // Against [cleanup], which swaps [snapshot] out under the same lock: exactly one side
             // frees each image.
             val kept = synchronized(this) {

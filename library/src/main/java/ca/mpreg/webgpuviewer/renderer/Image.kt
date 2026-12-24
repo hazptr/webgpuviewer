@@ -3,6 +3,7 @@ package ca.mpreg.webgpuviewer.renderer
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Log
+import androidx.compose.ui.unit.IntOffset
 import androidx.webgpu.GPUTexture
 import androidx.webgpu.GPUTextureView
 import androidx.webgpu.TextureFormat
@@ -79,6 +80,9 @@ class Image private constructor(
     var y: Float = 0f
 
     var backgroundColor: Int = 0xFF000000.toInt()
+
+    /** Where a capture of part of a page has its top-left on that page. Set before the image is shown. */
+    internal var pageOrigin: IntOffset = IntOffset.Zero
 
     internal var useImageLut = true
 
