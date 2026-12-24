@@ -431,13 +431,21 @@ class WebGpuRenderer {
                 }
                 throw e
             }
+            timestamp = NativeWindow.TIMESTAMP_AUTO
             this@WebGpuRenderer.surface = created
         }
 
         onRenderThread(initSurface)
     }
 
-    suspend fun render(fn: suspend (GPUCommandEncoder, GPUTexture) -> Unit): FrameResult {
+    /** What the window's buffers are stamped with; see [NativeWindow.setTimestamp]. */
+    private var timestamp = NativeWindow.TIMESTAMP_AUTO
+
+    /** Draws a frame with [fn], to show at [showAtNanos] ([System.nanoTime]), or once ready by default. */
+    suspend fun render(
+        showAtNanos: Long = NativeWindow.TIMESTAMP_AUTO,
+        fn: suspend (GPUCommandEncoder, GPUTexture) -> Unit,
+    ): FrameResult {
         if (!isAvailable) return FrameResult.Unavailable
         val startTime = if (profilingEnabled) System.nanoTime() else 0L
 
@@ -508,6 +516,9 @@ class WebGpuRenderer {
                 filters.endFrame(encoder, texture)
                 device.queue.submitAndRelease(encoder)
                 encoder = null
+                if (timestamp != showAtNanos && NativeWindow.setTimestamp(window, showAtNanos)) {
+                    timestamp = showAtNanos
+                }
                 surface.present()
             } catch (e: CancellationException) {
                 throw e
