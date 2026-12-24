@@ -32,6 +32,7 @@ import ca.mpreg.webgpuviewer.renderer.NativeWindow
 import ca.mpreg.webgpuviewer.renderer.ImageFilter
 import ca.mpreg.webgpuviewer.renderer.Sampler
 import ca.mpreg.webgpuviewer.renderer.TileRenderer
+import ca.mpreg.webgpuviewer.renderer.Uploads
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer.Companion.dispatcher
 import ca.mpreg.webgpuviewer.renderer.endAndRelease
@@ -459,6 +460,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             val snapshot = captureRenderState() ?: continue
             val moving = isMoving(snapshot)
             tiles.moving = moving
+            Uploads.moving = moving
             val holdsPosition = moving && holdsPosition(snapshot)
             val showAt = pacer?.showAt(
                 frameNanos,
