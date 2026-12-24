@@ -517,6 +517,9 @@ fun ImageViewerContinuous(
                 }
                 state.init(scope, surface, width, height)
                 surface.onChanged { w, h -> state.resize(w, h) }
+                // Within the callback, which the window outlives: by the time the finally below runs it is
+                // gone, and drawing one more frame to it loses the device.
+                surface.onDestroyed { state.cleanup() }
                 // After init, so Hdr.resolve has run and the surface's capability is known.
                 attachHdrSurface(view)
                 state.invalidate()
