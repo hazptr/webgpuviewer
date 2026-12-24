@@ -121,6 +121,10 @@ class WebGpuRenderer {
             Thread(runnable, "WebGPU-Render-Thread")
         }.asCoroutineDispatcher()
 
+        /** The display's shortest frame, which work sharing the render thread is cut to fit. Set by the viewers. */
+        @Volatile
+        internal var frameNanos = 1e9 / 60
+
         // Frame time profiling
         var profilingEnabled = false
 

@@ -3,6 +3,7 @@ package ca.mpreg.webgpuviewer
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.Display
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.MotionDurationScale
@@ -76,6 +77,18 @@ suspend fun AwaitPointerEventScope.waitForDown(timeout: Long) = try {
 fun Float.orZero(): Float = if (this.isNaN()) 0f else this
 
 fun Float.closeTo(x: Float, eps: Float = 0.0001f): Boolean = abs(this - x) < eps
+
+/**
+ * The fastest rate the display runs at in its current resolution. Not the current rate: an adaptive
+ * display idles slow, and is there when a viewer opens. Null if it reports none.
+ */
+internal fun Display.maxRefreshRate(): Float? {
+    val current = mode
+    return supportedModes
+        .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        .maxOfOrNull { it.refreshRate }
+        ?.takeIf { it > 0f }
+}
 
 @Composable
 fun RequestMaxRefreshRate() {

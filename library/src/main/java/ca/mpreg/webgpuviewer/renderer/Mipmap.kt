@@ -53,13 +53,17 @@ class Mipmap(
          * slack of a frame. A whole 2000x3000 page in one call is ~24MB of memcpy on the render
          * thread, which is several frames' worth.
          */
-        private const val UPLOAD_CHUNK_BYTES = 1 shl 20
+        private const val UPLOAD_CHUNK_BYTES = 1 shl 19
+
+        /** As [UPLOAD_CHUNK_BYTES] for [update], which an animation runs while the page moves. */
+        private const val UPDATE_CHUNK_BYTES = 1 shl 18
 
         /**
-         * Render thread time [upload] takes before yielding. A yield per chunk waits out a frame
-         * each, which held a large page's upload to about a chunk per frame.
+         * Share of a display frame [upload] and [update] keep the render thread for before yielding; the rest is for
+         * drawing the frame it held up. A yield per chunk waits out a frame each, which held a large
+         * page's upload to about a chunk per frame.
          */
-        private const val UPLOAD_SLICE_NANOS = 6_000_000L
+        private const val UPLOAD_FRAME_SHARE = 0.25
 
         /** Texel multiple every tile copy is widened to - see [writeSpan]. Two isn't enough. */
         private const val COPY_ALIGNMENT = 4
@@ -252,7 +256,7 @@ class Mipmap(
                     writeSpan(texture, pixels, x, tileWidth, x, x + tileWidth, y + row, row, rows)
 
                     row += rows
-                    if (System.nanoTime() - sliceStart >= UPLOAD_SLICE_NANOS) {
+                    if (System.nanoTime() - sliceStart >= WebGpuRenderer.frameNanos * UPLOAD_FRAME_SHARE) {
                         yield()
                         sliceStart = System.nanoTime()
                     }
@@ -372,9 +376,10 @@ class Mipmap(
         val top = (rect?.top ?: 0).coerceIn(0, height)
         val right = (rect?.right ?: width).coerceIn(left, width)
         val bottom = (rect?.bottom ?: height).coerceIn(top, height)
-        val rowsPerChunk = (UPLOAD_CHUNK_BYTES / (width * bytesPerPixel)).coerceAtLeast(1)
+        val rowsPerChunk = (UPDATE_CHUNK_BYTES / (width * bytesPerPixel)).coerceAtLeast(1)
         val tileCount = tilesRows * tilesCols
 
+        var sliceStart = System.nanoTime()
         for (r in top / tilesize until ceilDiv(bottom, tilesize)) {
             val tileY = r * tilesize
             val y0 = maxOf(top, tileY)
@@ -393,7 +398,10 @@ class Mipmap(
                         x0, x1, y, y - tileY, rows,
                     )
                     y += rows
-                    yield()
+                    if (System.nanoTime() - sliceStart >= WebGpuRenderer.frameNanos * UPLOAD_FRAME_SHARE) {
+                        yield()
+                        sliceStart = System.nanoTime()
+                    }
                 }
             }
         }
