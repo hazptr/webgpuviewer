@@ -31,6 +31,7 @@ import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.ImageFilter
 import ca.mpreg.webgpuviewer.renderer.Sampler
 import ca.mpreg.webgpuviewer.renderer.TileRenderer
+import ca.mpreg.webgpuviewer.renderer.Uploads
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer.Companion.dispatcher
 import ca.mpreg.webgpuviewer.renderer.endAndRelease
@@ -428,7 +429,9 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             if (windowCovers()) continue
             // Captured here, drawn on the GPU thread below - see this function's doc.
             val snapshot = captureRenderState() ?: continue
-            tiles.moving = isMoving(snapshot)
+            val moving = isMoving(snapshot)
+            tiles.moving = moving
+            Uploads.moving = moving
             drawing = launch(dispatcher) {
                 try {
                     if (holdUntilFinal && held(snapshot)) return@launch

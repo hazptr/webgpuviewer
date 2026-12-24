@@ -67,6 +67,7 @@ internal fun GPUTexture.destroyAndRelease() {
 internal fun GPUQueue.submitAndRelease(encoder: GPUCommandEncoder) {
     val commands = encoder.finish()
     submit(arrayOf(commands))
+    Uploads.onSubmit()
     commands.close()
     encoder.close()
 }
