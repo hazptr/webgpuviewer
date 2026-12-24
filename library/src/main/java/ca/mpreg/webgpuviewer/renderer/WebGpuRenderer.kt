@@ -107,7 +107,7 @@ class WebGpuRenderer {
             val free = File("/proc/meminfo").readLines().first { it.startsWith("MemAvailable") }
             val used = File("/proc/self/status").readLines().filter { it.startsWith("VmSize") || it.startsWith("VmRSS") }
             (used + free).joinToString { it.replace(Regex("\\s+"), " ") }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             "memory unknown"
         }
 
@@ -219,12 +219,12 @@ class WebGpuRenderer {
                     adapter =
                         instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
 
-                    val info = adapter.getInfo()
-                    adapterName = "${info.vendor} ${info.device} ${info.description}".trim()
+                    val info = runCatching { adapter.getInfo() }.getOrNull()
+                    adapterName = info?.let { "${it.vendor} ${it.device} ${it.description}".trim() } ?: "GPU unknown"
 
                     val requiredFeatures = listOfNotNull(
                         FeatureName.TimestampQuery,
-                        FeatureName.CoreFeaturesAndLimits.takeIf { info.vendorID != POWERVR },
+                        FeatureName.CoreFeaturesAndLimits.takeIf { info != null && info.vendorID != POWERVR },
                     ).filter { adapter.hasFeature(it) }.toIntArray()
 
                     val adapterLimits = adapter.getLimits()
@@ -236,9 +236,10 @@ class WebGpuRenderer {
                                 if (first) {
                                     deviceLostDetail = " (reason=$reason: $message" +
                                             (lastUncapturedError?.let { "; last error: $it" }
-                                                ?: "") + "; $adapterName; ${memory()})"
+                                                ?: "") + "; $adapterName"
                                 }
                                 deviceLost = true
+                                if (first) deviceLostDetail += "; ${memory()})"
                                 Log.e(
                                     "WebGpuRenderer",
                                     "WebGPU device lost reason=$reason: $message device=$lost"
