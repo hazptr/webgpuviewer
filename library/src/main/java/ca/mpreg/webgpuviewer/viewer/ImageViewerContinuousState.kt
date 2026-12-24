@@ -226,6 +226,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
 
     override val heldPages: List<ImagePage> get() = onScreenPages - marginPages.toSet()
 
+    override fun neighbours(): List<ImagePage> =
+        listOfNotNull(getPage(-pagesAbove - 1), getPage(pagesBelow + 1))
+
     /**
      * Pages the last frame reached below and above the current one. How many the viewport shows
      * depends on the zoom, so a decode window must follow this rather than a fixed count.
@@ -741,6 +744,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         marginPages = margin
         pagesBelow = below
         pagesAbove = above
+        nextPages = neighbours()
 
         if (scrolledThrough == null) {
             scrolledThrough = getPage(-1)?.takeIf { getPageHeight(it) > 0f }
