@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  VERSION: "60.5"
+  VERSION: "60.6"
 
 jobs:
   build:
