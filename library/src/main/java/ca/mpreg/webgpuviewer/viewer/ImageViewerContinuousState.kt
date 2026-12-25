@@ -777,8 +777,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         // As captureLocked and renderSnapshot have them, term for term.
         val y0 = (-scrollYInternal + slideOffset).toFloat()
         val cameraDocY = anchorDocY - y0 + 0.5f * screenH / s
-        val anchorX = screenW / 2f + s * (offsetX * screenW + WebGpuRenderer.offsetX * screenW)
-        val anchorY = screenH / 2f - s * cameraDocY + s * WebGpuRenderer.offsetY * screenH
+        val anchorX = round(screenW / 2f + s * (offsetX * screenW + WebGpuRenderer.offsetX * screenW))
+        val anchorY = round(screenH / 2f - s * cameraDocY + s * WebGpuRenderer.offsetY * screenH)
 
         PagePlacement(
             left = composeLeft(anchorX, s, screenW),
@@ -836,8 +836,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         val dstH = texture.height.toFloat()
         // Screen position of document space's origin - must mirror TileRenderer's continuous
         // anchor exactly, or the fast path, tile cache and Render pages disagree on placement.
-        val anchorX = dstW / 2f + s.scale * (s.offsetX * dstW + WebGpuRenderer.offsetX * dstW)
-        val anchorY = dstH / 2f - s.scale * s.cameraDocY + s.scale * WebGpuRenderer.offsetY * dstH
+        // On whole pixels, as it snaps its tiles, or a page without any leaves a line at its neighbour.
+        val anchorX = round(dstW / 2f + s.scale * (s.offsetX * dstW + WebGpuRenderer.offsetX * dstW))
+        val anchorY = round(dstH / 2f - s.scale * s.cameraDocY + s.scale * WebGpuRenderer.offsetY * dstH)
 
         if (hasImagePage) {
             renderPass(encoder, texture, s.backgroundColor) { pass ->
