@@ -19,6 +19,7 @@ import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_PAG
 import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_VISIBLE_PAGES
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.round
 
@@ -795,8 +796,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
     private fun composeLeft(anchorX: Float, scale: Float, screenW: Float) =
         round(anchorX - scale * screenW / 2f)
 
+    /** The offset is rounded, not the sum: a page half a pixel off would move by 2, then 0, as the anchor steps by 1. */
     private fun composeTop(anchorY: Float, scale: Float, docTop: Float) =
-        round(anchorY + scale * docTop)
+        anchorY + ceil(scale * docTop - 0.5f)
 
     /**
      * [page]'s slot top in document space, walked off [anchorDocY] as [captureLocked] does.
