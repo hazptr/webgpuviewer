@@ -35,7 +35,9 @@ import ca.mpreg.webgpuviewer.viewer.ComposePageHost.Companion.IDLE_INTERVAL_MS
 import ca.mpreg.webgpuviewer.viewer.ComposePageHost.Companion.STILL_PASSES
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -564,8 +566,9 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
         private var released = false
 
         /**
-         * Unconditional captures after attach: composition lands on the recomposer's clock, so the first draws
-         * may be empty with nothing marking them dirty afterwards.
+         * Captures allowed off screen after attach, unconditional unless the page is sized by its content:
+         * composition lands on the recomposer's clock, so the first draws may be empty with nothing marking
+         * them dirty afterwards.
          */
         private var warmup = 0
 
@@ -640,12 +643,14 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             if (uploading) return
 
             val parked = isParked()
+            var attached = false
             // Before the size is resolved, because a page wrapping its content has nothing to
             // measure until the view is attached and the composition has landed in it.
             if (!parked && view.parent == null) {
                 warmup = WARMUP_FRAMES
                 addView(view)
                 placeView()
+                attached = true
             }
 
             // Every pass: rotation, dual-page switches and content changes all resize it.
@@ -662,6 +667,8 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
                 failures = 0
             }
             if (parked) return
+            // Off screen its first draw can wait a frame, rather than land on top of the composition in one.
+            if (attached && !page.isOnScreen && page.parent is ImageViewerContinuousState) return
             if (failures >= MAX_FAILURES) {
                 // Transient shortages (mostly memory) pass; retry at idle pace rather than leave the page blank.
                 if (System.nanoTime() - failedAtNanos < FAILURE_COOLDOWN_NANOS) return
@@ -679,7 +686,8 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
 
             if (warmup > 0) {
                 warmup--
-                dirty = true
+                // Not for a page sized by its content, which has composed by the time it has a size.
+                if (page.size != ComposePageSize.Wrap) dirty = true
             }
             if (!dirty) return
 
@@ -781,7 +789,6 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
         /** Draws [bounds] of the content into the scratch bitmap and uploads it as the page's image. */
         private fun upload(bounds: IntRect) {
             val bitmap = scratchBitmap(bounds.width, bounds.height)
-            val buffer = pixels ?: return
             val size = IntSize(bitmap.width, bitmap.height)
 
             canvas.setBitmap(bitmap)
@@ -794,15 +801,14 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
                 canvas.setBitmap(null)
             }
 
-            buffer.rewind()
-            bitmap.copyPixelsToBuffer(buffer)
-            buffer.rewind()
-
             val first = !page.hasSnapshot
             lastCaptureNanos = System.nanoTime()
             uploading = true
             scope.launch {
                 try {
+                    // Off the main thread, as it costs what the drawing does. Nothing else touches [scratch] or
+                    // [pixels] while [uploading].
+                    val buffer = withContext(Dispatchers.Default) { copyPixels(bitmap) }
                     page.capture(buffer, size, bounds.topLeft)
                     failures = 0
                     // [ImagePage.invalidate] only redraws a page already on screen; a first frame isn't, so
@@ -818,6 +824,19 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
                 // Not in a finally: a launch on a cancelled scope never runs its body, leaving the flag set.
                 uploading = false
             }
+        }
+
+        /** [bitmap]'s pixels in [pixels], which is reused. */
+        private fun copyPixels(bitmap: Bitmap): ByteBuffer {
+            // ARGB_8888 is RGBA byte order, matching RGBA8Unorm; writeTexture needs a direct native-order
+            // buffer. Sides are capped by [maxCaptureSide], so this fits an Int.
+            val buffer = pixels ?: ByteBuffer.allocateDirect(bitmap.width * bitmap.height * Int.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .also { pixels = it }
+            buffer.rewind()
+            bitmap.copyPixelsToBuffer(buffer)
+            buffer.rewind()
+            return buffer
         }
 
         /** Reused: a Canvas per frame is an allocation per frame. */
@@ -843,12 +862,7 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             // Dropped first so a throw below can't leave [scratch] pointing at the recycled bitmap.
             scratch = null
             pixels = null
-            // ARGB_8888 is RGBA byte order, matching RGBA8Unorm; writeTexture needs a direct native-order
-            // buffer. Sides are capped by [maxCaptureSide], so this fits an Int.
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            pixels = ByteBuffer.allocateDirect(width * height * Int.SIZE_BYTES)
-                .order(ByteOrder.nativeOrder())
-            return bitmap.also { scratch = it }
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { scratch = it }
         }
 
         /**
@@ -899,9 +913,8 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             }
             // Detaching disposes the composition, so an out-of-reach page costs nothing in the viewer's cache.
             if (built && view.parent != null) removeView(view)
-            scratch?.recycle()
-            scratch = null
-            pixels = null
+            // An upload in flight still reads them, and leaves them to the collector.
+            dropScratch()
         }
     }
 
@@ -937,7 +950,7 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
         /** A second at sixty frames: long enough for any composition to land. */
         const val MAX_UNSIZED_PASSES = 60
 
-        /** Frames captured unconditionally after an attach - see [PageRenderer.needsEveryFrame]. */
+        /** Frames a page may be captured in off screen after an attach - see [PageRenderer.warmup]. */
         const val WARMUP_FRAMES = 3
 
         /** Page offset below which a turn counts as settled, matching the viewer's own spring. */
