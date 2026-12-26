@@ -11,6 +11,7 @@ import ca.mpreg.webgpuviewer.ImageUtil
 import ca.mpreg.webgpuviewer.Trim
 import ca.mpreg.webgpuviewer.renderer.Image.Companion.TILESIZE
 import ca.mpreg.webgpuviewer.renderer.Image.Companion.invoke
+import ca.mpreg.webgpuviewer.viewer.StripEdges
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
@@ -630,6 +631,19 @@ class Image private constructor(
             )
         }
 
+        /** With the image's top, if this is its [first] tile row, and bottom, if its [last], on the page's [edges]. */
+        internal fun meeting(edges: StripEdges, first: Boolean, last: Boolean): Placement {
+            val bottom = dstTop + dstHeight
+            return extended(
+                Extend(
+                    left = 0f,
+                    top = if (first) dstTop - edges.snapTop(dstTop) else 0f,
+                    right = 0f,
+                    bottom = if (last) edges.snapBottom(bottom) - bottom else 0f,
+                )
+            )
+        }
+
         companion object {
             /** All [width] x [height] texels, [scale] times over at normalised ([x], [y]). */
             fun whole(dst: GPUTexture, x: Float, y: Float, scale: Float, width: Int, height: Int) =
@@ -756,7 +770,7 @@ class Image private constructor(
      * its [Mipmap.scale]. [read], in this image's pixels, is what its reads may reach: past it they
      * clamp, as they do at a tile's edge.
      */
-    fun prepareTilesForRender(
+    internal fun prepareTilesForRender(
         dst: GPUTexture,
         x: Float,
         y: Float,
@@ -764,6 +778,8 @@ class Image private constructor(
         src: RectF? = null,
         source: Mipmap? = null,
         read: RectF? = null,
+        /** The page's, for the image's own top and bottom to land on; repeats its last row where it falls short. */
+        edges: StripEdges? = null,
     ): List<TileForDraw> {
         if (isHdr) Hdr.noteHdrDrawn(this, hdrHeadroom)
         if (mipmaps.isEmpty()) return emptyList()
@@ -826,7 +842,10 @@ class Image private constructor(
                     levelScale * (r - l), levelScale * (b - t),
                     l, t, r - l, b - t,
                     tile.width.toFloat(), tile.height.toFloat(),
-                ),
+                ).let {
+                    if (edges == null) it
+                    else it.meeting(edges, first = t == srcT - tile.y, last = b == srcB - tile.y)
+                },
                 floatArrayOf(
                     read?.let { max(floor(it.left * s - tile.x), 0f) } ?: 0f,
                     read?.let { max(floor(it.top * s - tile.y), 0f) } ?: 0f,

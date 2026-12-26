@@ -19,7 +19,6 @@ import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_PAG
 import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_VISIBLE_PAGES
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.round
 
@@ -573,6 +572,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         val docTop: Float,
         val pageHeight: Float,
         val contentHeight: Float,
+        /** Where the content ends: the next page's [docTop] itself without a gap, see [StripEdges.of]. */
+        val docBottom: Float,
         /** As [getPageHeight] measured it, so the draw places what the layout sized. */
         val crop: Rect?,
     )
@@ -609,7 +610,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         return s.pages.map { vp ->
             val page = tiled(vp.page) ?: return@map true
             tiles.ensureTiles(
-                page, width, height, s.cameraDocY, vp.docTop, vp.contentHeight, s.offsetX, s.scale,
+                page, width, height, s.cameraDocY, vp.docTop, vp.contentHeight, vp.docBottom, s.offsetX, s.scale,
                 vp.crop,
             )
         }.all { it }
@@ -690,6 +691,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             above = -iBack
             val contentHeight = getPageHeight(page)
             val pageHeight = contentHeight + pageGapPx
+            val nextTop = docTopBack
             docTopBack -= pageHeight
             yTop -= pageHeight
             // Walking up, so the first match is the deepest one above page 0.
@@ -700,8 +702,11 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             // Walked upward, so each goes in front of the last - top to bottom, as the
             // forward walk appends.
             if (page.isDecoded && contentHeight > 0f) {
+                // Not summed again: that rounds, and could end a pixel short of the next page.
+                val docBottom = if (pageGapPx == 0f) nextTop else docTopBack + contentHeight
                 pages.add(
-                    0, VisiblePage(page, docTopBack, pageHeight, contentHeight, cropFor(page))
+                    0,
+                    VisiblePage(page, docTopBack, pageHeight, contentHeight, docBottom, cropFor(page)),
                 )
             }
             // Unsized (composed, pre-measure): skip rather than end the walk, or every later page vanishes.
@@ -734,7 +739,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                 visible.add(page)
                 if (y >= screenBot) margin.add(page)
                 if (page.isDecoded && contentHeight > 0f) {
-                    pages.add(VisiblePage(page, docTop, pageHeight, contentHeight, cropFor(page)))
+                    pages.add(VisiblePage(page, docTop, pageHeight, contentHeight, docTop + contentHeight, cropFor(page)))
                 }
             }
 
@@ -798,7 +803,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
 
     /** The offset is rounded, not the sum: a page half a pixel off would move by 2, then 0, as the anchor steps by 1. */
     private fun composeTop(anchorY: Float, scale: Float, docTop: Float) =
-        anchorY + ceil(scale * docTop - 0.5f)
+        StripEdges.at(anchorY, scale, docTop)
 
     /**
      * [page]'s slot top in document space, walked off [anchorDocY] as [captureLocked] does.
@@ -858,6 +863,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                     val shiftY = crop?.let { pageScale * (page.height / 2f - it.exactCenterY()) }
                         ?: 0f
 
+                    val edges = StripEdges.of(anchorY, s.scale, vp.docTop, vp.docBottom)
+
                     // Tiles first, marking the stencil; the sampler below shades only what is
                     // left, and nothing once the draw reports full coverage.
                     val covered = tiles.draw(
@@ -867,6 +874,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                         s.cameraDocY,
                         vp.docTop,
                         vp.contentHeight,
+                        vp.docBottom,
                         s.offsetX,
                         s.scale,
                         s.suppressGeneration,
@@ -915,6 +923,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                                     )
                                 },
                                 filtered = tiles.filteredRegions(image),
+                                // A composed page's image is only the part of it with something on.
+                                edges = edges.takeIf { origin == null },
                             )
                         }
                     }
@@ -922,14 +932,13 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                     // Last, and over this page's content band only - pages tile vertically, so
                     // veiling anything taller fades its neighbours too.
                     if (page.fade < 1f) {
-                        val top = anchorY + s.scale * vp.docTop
                         page.drawFade(
                             pass,
                             texture.format,
                             (anchorX - s.scale * dstW / 2f) / dstW,
-                            top / dstH,
+                            edges.top / dstH,
                             (anchorX + s.scale * dstW / 2f) / dstW,
-                            (top + s.scale * vp.contentHeight) / dstH
+                            edges.bottom / dstH
                         )
                     }
                 }
