@@ -41,6 +41,7 @@ import ca.mpreg.webgpuviewer.renderer.RenderPage.renderFast
 import ca.mpreg.webgpuviewer.renderer.RenderPage.samplerVariant
 import ca.mpreg.webgpuviewer.renderer.RenderPage.variantFor
 import ca.mpreg.webgpuviewer.viewer.ImagePage
+import ca.mpreg.webgpuviewer.viewer.StripEdges
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
@@ -737,7 +738,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         /** Only this part of [image], in its pixels, in place - see [Image.prepareTilesForRender]. */
         src: RectF? = null,
         filtered: ImageFilterChain.Regions? = null,
-    ) = renderImageTiled(pass, image, dst, x, y, scale, variantFor(linear, masked), src, filtered)
+        edges: StripEdges? = null,
+    ) = renderImageTiled(pass, image, dst, x, y, scale, variantFor(linear, masked), src, filtered, edges)
 
     /**
      * As [render], for [renderFast]/[ImagePage.ImageSingle.renderPage] - draws every tile
@@ -754,10 +756,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         variant: TileVariant,
         src: RectF? = null,
         filtered: ImageFilterChain.Regions? = null,
+        edges: StripEdges? = null,
     ) {
         val regions = filtered
         if (regions == null) {
-            for (tile in image.prepareTilesForRender(dst, x, y, scale, src)) {
+            for (tile in image.prepareTilesForRender(dst, x, y, scale, src, edges = edges)) {
                 drawTile(pass, dst, tile, variant, image.useImageLut)
             }
             return
@@ -767,7 +770,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             val r = RectF(rect.left, rect.top, rect.right, rect.bottom)
             if (crop != null && !r.intersect(crop)) return
             val limit = read?.let { RectF(it.left, it.top, it.right, it.bottom) }
-            for (tile in image.prepareTilesForRender(dst, x, y, scale, r, source, limit)) {
+            for (tile in image.prepareTilesForRender(dst, x, y, scale, r, source, limit, edges)) {
                 drawTile(pass, dst, tile, variant, image.useImageLut)
             }
         }
