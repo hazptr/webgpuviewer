@@ -31,12 +31,14 @@ import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer.Companion.mutex
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer.Companion.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -342,12 +344,22 @@ class WebGpuRenderer {
     @Volatile
     private var resizePending = false
 
+    /** The window is going away: a frame drawn to it from here on would lose the device. */
+    @Volatile
+    private var closing = false
+
+    /** [cleanup]'s, when it goes on after it returned. */
+    @Volatile
+    private var closingJob: Job? = null
+
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
         if (!isAvailable) {
             Log.w("WebGpuRenderer", "init called but WebGPU not available: $unavailableReason")
             return
         }
+        // It would take this surface for the one it closes. Quick by now: that one's window is gone.
+        closingJob?.let { runBlocking { it.join() } }
         this.scope = scope
         this.pendingSurface = surface
         this.width = width.coerceIn(0, MAX_SURFACE_DIMENSION)
@@ -452,6 +464,7 @@ class WebGpuRenderer {
         mutex.withLock {
             // Only [init]/[resize] can build one, so a redraw alone accomplishes nothing.
             val surface = surface ?: return FrameResult.Unavailable
+            if (closing) return FrameResult.Unavailable
             // A stale surface from before a resize shrunk below this would otherwise still reach
             // getCurrentTexture - [createSurface]/[reconfigure] refuse to configure one this small.
             if (width < MIN_SURFACE_DIMENSION || height < MIN_SURFACE_DIMENSION) {
@@ -509,11 +522,13 @@ class WebGpuRenderer {
 
             var encoder: GPUCommandEncoder? = null
             try {
+                if (closing) return FrameResult.Unavailable
                 encoder = device.createCommandEncoder()
                 // Draws into an offscreen texture when filters are enabled; endFrame runs them
                 // over it and lands the result on the swapchain.
                 fn(encoder, filters.beginFrame(texture))
                 filters.endFrame(encoder, texture)
+                if (closing) return FrameResult.Unavailable
                 device.queue.submitAndRelease(encoder)
                 encoder = null
                 if (timestamp != showAtNanos && NativeWindow.setTimestamp(window, showAtNanos)) {
@@ -583,6 +598,7 @@ class WebGpuRenderer {
                 }
                 pendingSurface = null
                 resizePending = false
+                closing = false
             }
         }
 
@@ -594,13 +610,19 @@ class WebGpuRenderer {
             runBlocking {
                 doCleanup()
             }
-        } else {
-            runBlocking(dispatcher) {
-                doCleanup()
-            }
+        } else if (!closing) {
+            closing = true
+            val job = CoroutineScope(dispatcher).launch { doCleanup() }
+            closingJob = job
+            // Not to its end: the frame that holds [mutex] may be waiting for a free buffer, which in a TextureView only
+            // this thread can give it. Both stood still for 4 s. Once this returns the window goes, and that wait with it.
+            runBlocking { withTimeoutOrNull(CLOSE_WAIT_MS) { job.join() } }
         }
     }
 }
+
+/** Longer than a frame takes to finish. */
+private const val CLOSE_WAIT_MS = 50L
 
 /** Suboptimal still draws - it only asks to be reconfigured eventually. */
 private fun Int.isSurfaceSuccess(): Boolean =
