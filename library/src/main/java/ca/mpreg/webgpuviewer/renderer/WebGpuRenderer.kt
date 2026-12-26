@@ -483,7 +483,7 @@ class WebGpuRenderer {
             }
 
             val current = try {
-                surface.getCurrentTexture()
+                NativeWindow.currentTexture(surface)
             } catch (e: Exception) {
                 Log.w("WebGpuRenderer", "Failed to get current texture", e)
                 return FrameResult.Retry
@@ -519,7 +519,7 @@ class WebGpuRenderer {
                 if (timestamp != showAtNanos && NativeWindow.setTimestamp(window, showAtNanos)) {
                     timestamp = showAtNanos
                 }
-                surface.present()
+                NativeWindow.present(surface)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

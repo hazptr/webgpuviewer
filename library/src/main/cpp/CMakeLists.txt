@@ -14,4 +14,4 @@ add_library(resize SHARED
     window.cpp
 )
 
-target_link_libraries(resize android jnigraphics log)
+target_link_libraries(resize android dl jnigraphics log)
