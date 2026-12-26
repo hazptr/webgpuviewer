@@ -75,6 +75,7 @@ import ca.mpreg.webgpuviewer.renderer.TileRenderer.Companion.TILE_SIZES
 import ca.mpreg.webgpuviewer.renderer.TileRenderer.Companion.TILE_SIZE_MARGIN
 import ca.mpreg.webgpuviewer.renderer.TileRenderer.Companion.TILE_SIZE_SAMPLES
 import ca.mpreg.webgpuviewer.viewer.ImagePage
+import ca.mpreg.webgpuviewer.viewer.StripEdges
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -251,6 +252,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         /** Float error at a tile edge shared by two grids, in pixels: not overlap. */
         private const val EDGE_EPSILON = 0.01f
+
+        /** How far a tile goes on past its page's edge, in its texels: more than a filtered read there takes. */
+        private const val EDGE_TEXELS = 2f
 
         // Explicit (not auto-inferred) so it can be shared across
         // blitPipeline/blitPipelineStencilWrite - an implicit/auto pipeline layout is unique to the
@@ -1624,6 +1628,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         pageScale: Float,
         tileSize: Int,
         crop: Rect? = null,
+        edges: StripEdges? = null,
     ): GridPlacement? {
         val ts = tileSize.toFloat()
         // Drawn extent from the page's centre, narrowed to [crop].
@@ -1640,15 +1645,15 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val wantL = max(-anchorX - ts, -left)
         val wantR = min(dstWidth - anchorX + ts, right)
-        val wantT = max(-anchorY - ts, centerYOffset - top)
-        val wantB = min(dstHeight - anchorY + ts, centerYOffset + bottom)
-
         val snapX = round(anchorX)
         val snapY = round(anchorY)
+        val wantT = max(-anchorY - ts, edges?.let { it.top - snapY } ?: (centerYOffset - top))
+        val wantB = min(dstHeight - anchorY + ts, edges?.let { it.bottom - snapY } ?: (centerYOffset + bottom))
+
         val clipL = snapX - left
-        val clipT = snapY + centerYOffset - top
+        val clipT = edges?.top ?: (snapY + centerYOffset - top)
         val clipR = snapX + right
-        val clipB = snapY + centerYOffset + bottom
+        val clipB = edges?.bottom ?: (snapY + centerYOffset + bottom)
 
         return GridPlacement(
             ts, snapX, snapY, clipL, clipT, clipR, clipB, wantL, wantR, wantT, wantB
@@ -1911,7 +1916,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * independently rounding each one's own anchor could leave adjacent grids disagreeing by a
      * pixel at their shared seam (`round(a) + b` isn't generally `round(a + b)`). Recomputing the
      * same camera anchor from the same inputs every caller passes keeps it identical regardless
-     * of which page is drawing, so two adjacent pages' clip boundaries always agree exactly.
+     * of which page is drawing. Where the page is cut comes from [docTop] and [docBottom], through
+     * [StripEdges], for two pages to be cut on the same pixel.
      */
     fun draw(
         pass: GPURenderPassEncoder,
@@ -1920,12 +1926,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         cameraDocY: Float,
         docTop: Float,
         pageHeight: Float,
+        docBottom: Float,
         viewerOffsetX: Float,
         scale: Float,
         suppressGeneration: Boolean,
         crop: Rect? = null,
     ): Boolean = drawContinuous(
-        pass, page, dst.width, dst.height, dst.format, cameraDocY, docTop, pageHeight, viewerOffsetX,
+        pass, page, dst.width, dst.height, dst.format, cameraDocY, docTop, pageHeight, docBottom, viewerOffsetX,
         scale, suppressGeneration, crop,
     )
 
@@ -1937,11 +1944,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         cameraDocY: Float,
         docTop: Float,
         pageHeight: Float,
+        docBottom: Float,
         viewerOffsetX: Float,
         scale: Float,
         crop: Rect? = null,
     ): Boolean = drawContinuous(
-        null, page, width, height, 0, cameraDocY, docTop, pageHeight, viewerOffsetX, scale, false, crop,
+        null, page, width, height, 0, cameraDocY, docTop, pageHeight, docBottom, viewerOffsetX, scale, false, crop,
     )
 
     private fun drawContinuous(
@@ -1953,6 +1961,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         cameraDocY: Float,
         docTop: Float,
         pageHeight: Float,
+        docBottom: Float,
         viewerOffsetX: Float,
         scale: Float,
         suppressGeneration: Boolean,
@@ -1975,6 +1984,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             applyRetainWindow = false,
             useStencilMask = true,
             crop = crop,
+            edges = StripEdges.of(round(a.anchorY), scale, docTop, docBottom),
         )
     }
 
@@ -1999,6 +2009,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         applyRetainWindow: Boolean,
         useStencilMask: Boolean = false,
         crop: Rect? = null,
+        edges: StripEdges? = null,
         liveAnchorX: Float = anchorX,
         liveAnchorY: Float = anchorY,
         livePageScale: Float = pageScale,
@@ -2056,7 +2067,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val gp =
             gridPlacement(
-                page, dstWidth, dstHeight, anchorX, anchorY, centerYOffset, pageScale, st.tileSize, crop
+                page, dstWidth, dstHeight, anchorX, anchorY, centerYOffset, pageScale, st.tileSize, crop,
+                edges,
             )
         if (gp == null) {
             st.pending.clear()
@@ -2112,7 +2124,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     liveAnchorY == anchorY
                 ) gp else gridPlacement(
                     page, dstWidth, dstHeight, liveAnchorX, liveAnchorY, centerYOffset,
-                    livePageScale, st.tileSize, crop
+                    livePageScale, st.tileSize, crop, edges
                 )
                 if (live != null) drawStale(pass, format, st, live, livePageScale)
             }
@@ -2967,6 +2979,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // A halo past the page's edge would read nothing, which a network takes for black, darkening
         // the outermost rows. So the edges are extended as a clamped read would: top and bottom for
         // every image, sides only at the outer ends - between two pages, the other page is there.
+        // Without a halo too: the page ends within a texel, and enlarged while a zoom goes on, that
+        // texel's empty rest is a dark line. The blit's clip keeps the page to its size.
         val images = ArrayList<Triple<Image, Float, Float>>()
         st.page.forEachImage { image, offsetX, imageScale ->
             if (image.mipmaps.isNotEmpty()) images.add(Triple(image, offsetX, imageScale))
@@ -2982,12 +2996,15 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 val targetX = -originX + inset + s * srcOffsetX + si * image.offsetX
                 val targetY = centerY - originY + inset + si * image.offsetY
                 val (x, y) = solveImagePlacement(targetX, targetY, si, image, dst, dst)
-                val extend = if (inset > 0f) Extend(
-                    left = if (srcOffsetX == leftmost) inset else 0f,
-                    top = inset,
-                    right = if (srcOffsetX == rightmost) inset else 0f,
-                    bottom = inset,
-                ) else null
+                val by = max(inset, EDGE_TEXELS)
+                // Two pages side by side may differ in height, and the clip fits the taller.
+                val byHeight = if (images.size == 1) by else inset
+                val extend = Extend(
+                    left = if (srcOffsetX == leftmost) by else 0f,
+                    top = byHeight,
+                    right = if (srcOffsetX == rightmost) by else 0f,
+                    bottom = byHeight,
+                )
                 tilesFilters.draw(
                     pass,
                     image,
