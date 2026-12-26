@@ -1,5 +1,8 @@
 package ca.mpreg.webgpuviewer.renderer
 
+import androidx.webgpu.GPUSurface
+import androidx.webgpu.GPUSurfaceTexture
+
 /**
  * What androidx.webgpu leaves out for a window.
  *
@@ -19,6 +22,16 @@ internal object NativeWindow {
      * [TIMESTAMP_AUTO] for at once. False if the window doesn't take one.
      */
     external fun setTimestamp(window: Long, nanos: Long): Boolean
+
+    /**
+     * [GPUSurface.getCurrentTexture], which waits while no buffer is free. A garbage collection during its own call
+     * stops the app until that wait ends, and in a TextureView the main thread is what frees a buffer: both stood
+     * still until the wait timed out after 4 s.
+     */
+    external fun currentTexture(surface: GPUSurface): GPUSurfaceTexture
+
+    /** [GPUSurface.present], which can wait too; see [currentTexture]. */
+    external fun present(surface: GPUSurface)
 
     const val TIMESTAMP_AUTO = Long.MIN_VALUE
 }
