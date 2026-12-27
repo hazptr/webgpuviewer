@@ -3,6 +3,8 @@ package ca.mpreg.webgpuviewer.renderer
 import android.annotation.SuppressLint
 import android.util.Log
 import android.view.Surface
+import androidx.webgpu.AdapterType
+import androidx.webgpu.BackendType
 import androidx.webgpu.DeviceLostCallback
 import androidx.webgpu.FeatureLevel
 import androidx.webgpu.FeatureName
@@ -103,6 +105,10 @@ class WebGpuRenderer {
         private const val POWERVR = 0x1010
 
         private var adapterName = ""
+
+        /** The "GPU" is the processor: everything works, slowly. */
+        var isSoftware = false
+            private set
 
         /** What the system has free and this process uses, as drivers report other failures as out-of-memory too. */
         private fun memory(): String = try {
@@ -219,10 +225,16 @@ class WebGpuRenderer {
                     instance = createInstance(GPUInstanceDescriptor())
 
                     adapter =
-                        instance.requestAdapter(GPURequestAdapterOptions(featureLevel = FeatureLevel.Compatibility))
+                        instance.requestAdapter(
+                            GPURequestAdapterOptions(
+                                featureLevel = FeatureLevel.Compatibility,
+                                backendType = WebGpuOptions.backendType,
+                            )
+                        )
 
                     val info = runCatching { adapter.getInfo() }.getOrNull()
                     adapterName = info?.let { "${it.vendor} ${it.device} ${it.description}".trim() } ?: "GPU unknown"
+                    isSoftware = info?.adapterType == AdapterType.CPU
 
                     val requiredFeatures = listOfNotNull(
                         FeatureName.TimestampQuery,
@@ -271,6 +283,8 @@ class WebGpuRenderer {
                         "WebGpuRenderer",
                         "maxTextureDimension2D adapter=${adapterLimits.maxTextureDimension2D} device=$maxTextureDimension2D"
                     )
+                    // Dawn falls back to this one without a driver it can use: it takes every call and draws nothing
+                    check(info?.backendType != BackendType.Null) { "no usable driver" }
                     check(
                         limits.maxImmediateSize >= IMMEDIATE_BYTES &&
                                 instance.hasWGSLLanguageFeature(
