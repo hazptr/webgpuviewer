@@ -277,7 +277,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     var fetchPage: ((Int) -> ImagePage?)? = null
 
-    /** Once per outage, on the render dispatcher - see [FrameResult.Unavailable]. */
+    /**
+     * Once per outage, on any thread: nothing can be drawn. With the reason, or null when there is only no surface to
+     * draw to yet, or not anymore.
+     */
     var onRenderUnavailable: ((String?) -> Unit)? = null
 
     var onPageChange: ((Int) -> Unit)? = null
@@ -346,7 +349,11 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
-        this.renderer.init(scope, surface, width, height)
+        try {
+            renderer.init(scope, surface, width, height)
+        } catch (e: Exception) {
+            reportUnavailable("no swapchain: ${e.message}")
+        }
         reshow = true
         this.scope = scope
         Hdr.requestFrame = invalidateCallback
@@ -362,7 +369,11 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     @Synchronized
     fun resize(width: Int, height: Int) {
-        renderer.resize(width, height)
+        try {
+            renderer.resize(width, height)
+        } catch (e: Exception) {
+            reportUnavailable("no swapchain: ${e.message}")
+        }
         reshow = true
         invalidate()
     }
@@ -379,7 +390,21 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     private var reportedUnavailable = false
 
     @Volatile
+    private var reportedReason: String? = null
+
+    @Volatile
     private var retries = 0
+
+    private fun reportUnavailable(reason: String?) {
+        reportedUnavailable = true
+        reportedReason = reason
+        if (reason == null) {
+            Log.d("ImageViewerState", "Nothing to draw to")
+        } else {
+            Log.e("ImageViewerState", "Nothing can be drawn: $reason")
+        }
+        onRenderUnavailable?.runCatching { invoke(reason) }
+    }
 
     // Wakes [collect] when there is nothing to draw. Buffered, so no send races [dirty]'s check.
     private val renderWake = Channel<Unit>(Channel.CONFLATED)
@@ -488,20 +513,17 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
                         // Past the cap, park until something else invalidates.
                         FrameResult.Retry -> {
                             shown = null
-                            if (++retries <= MAX_RETRIES) invalidate()
+                            retries++
+                            if (retries <= MAX_RETRIES) invalidate()
+                            if (retries == MAX_RETRIES + 1) reportUnavailable("no frame in $MAX_RETRIES tries")
                         }
 
                         // No invalidate: leaving [dirty] clear parks the loop on [renderWake]
                         // rather than spinning the frame clock, and a later resize still wakes it.
                         FrameResult.Unavailable -> {
                             shown = null
-                            if (!reportedUnavailable) {
-                                reportedUnavailable = true
-                                val reason =
-                                    WebGpuRenderer.unavailableReason ?: "no render surface"
-                                Log.e("ImageViewerState", "Nothing can be drawn: $reason")
-                                onRenderUnavailable?.runCatching { invoke(reason) }
-                            }
+                            val reason = WebGpuRenderer.unavailableReason
+                            if (!reportedUnavailable || reason != reportedReason) reportUnavailable(reason)
                         }
                     }
                 } finally {
