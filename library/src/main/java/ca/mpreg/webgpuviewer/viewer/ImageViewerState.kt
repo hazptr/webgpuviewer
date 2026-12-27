@@ -283,6 +283,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
      */
     var onRenderUnavailable: ((String?) -> Unit)? = null
 
+    /** After every frame that went to the window with a loaded image page in it, on the render thread. */
+    @Volatile
+    var onPagePresented: (() -> Unit)? = null
+
     var onPageChange: ((Int) -> Unit)? = null
     var onTap: ((Offset) -> Unit)? = null
 
@@ -508,6 +512,9 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
                         FrameResult.Drawn -> {
                             reportedUnavailable = false
                             retries = 0
+                            if (renderer.hasPresented && pagesOf(snapshot).any(::isLoadedImage)) {
+                                onPagePresented?.runCatching { invoke() }
+                            }
                         }
 
                         // Past the cap, park until something else invalidates.
@@ -589,6 +596,18 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         val page = s.currentPage
         return isPanning || s.offset != 0f || animationJob?.isActive == true ||
                 page.animationJob?.isActive == true || page.isScaleAnimating || page.isFlinging
+    }
+
+    /** The pages [snapshot] shows. */
+    protected open fun pagesOf(snapshot: Any): List<ImagePage> =
+        listOfNotNull((snapshot as? RenderSnapshot)?.currentPage)
+
+    /** Neither a placeholder nor composed. */
+    private fun isLoadedImage(page: ImagePage?): Boolean = when (page) {
+        is ImagePage.Compose -> false
+        is ImagePage.ImageSpread -> isLoadedImage(page.left) || isLoadedImage(page.right)
+        is ImagePage.ImageSingle -> page.hasUploadedImage && !page.isPlaceholder
+        else -> false
     }
 
     /** What [snapshot] shows, equal for the same pages at the same place and zoom. */

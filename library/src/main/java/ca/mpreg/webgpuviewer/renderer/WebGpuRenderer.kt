@@ -464,6 +464,10 @@ class WebGpuRenderer {
         onRenderThread(initSurface)
     }
 
+    /** Whether the last [render] got its frame to the window: one that threw is [FrameResult.Drawn] too. Render thread. */
+    internal var hasPresented = false
+        private set
+
     /** What the window's buffers are stamped with; see [NativeWindow.setTimestamp]. */
     private var timestamp = NativeWindow.TIMESTAMP_AUTO
 
@@ -472,6 +476,7 @@ class WebGpuRenderer {
         showAtNanos: Long = NativeWindow.TIMESTAMP_AUTO,
         fn: suspend (GPUCommandEncoder, GPUTexture) -> Unit,
     ): FrameResult {
+        hasPresented = false
         if (!isAvailable) return FrameResult.Unavailable
         val startTime = if (profilingEnabled) System.nanoTime() else 0L
 
@@ -549,6 +554,7 @@ class WebGpuRenderer {
                     timestamp = showAtNanos
                 }
                 NativeWindow.present(surface)
+                hasPresented = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
