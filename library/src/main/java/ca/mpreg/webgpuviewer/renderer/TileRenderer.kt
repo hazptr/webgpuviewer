@@ -229,7 +229,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         private val device get() = WebGpuRenderer.device
 
-        private val timestampsSupported = device.hasFeature(FeatureName.TimestampQuery)
+        private val timestampsSupported by lazy { device.hasFeature(FeatureName.TimestampQuery) }
 
         // Nearest: tiles are blitted 1:1 at integer pixel positions, so this is an exact copy.
         private val blitSampler by lazy {
