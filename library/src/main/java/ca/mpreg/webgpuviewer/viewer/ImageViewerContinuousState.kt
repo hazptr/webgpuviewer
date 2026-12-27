@@ -597,11 +597,15 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         return isPanning || isFlinging || isScaleAnimating || animationJob?.isActive == true
     }
 
+    override fun pagesOf(snapshot: Any): List<ImagePage> {
+        val s = snapshot as? ContinuousRenderSnapshot ?: return super.pagesOf(snapshot)
+        // Not the margin's: a prefetch decode there changes nothing on screen.
+        return s.pages.map { it.page }.filter { it !in marginPages }
+    }
+
     override fun viewOf(snapshot: Any): Any? {
         val s = snapshot as? ContinuousRenderSnapshot ?: return super.viewOf(snapshot)
-        // Not the margin's: a prefetch decode there changes nothing on screen.
-        val shown = s.pages.map { it.page }.filter { it !in marginPages }
-        return listOf(shown, s.cameraDocY, s.offsetX, s.scale, width, height)
+        return listOf(pagesOf(s), s.cameraDocY, s.offsetX, s.scale, width, height)
     }
 
     override fun tilesComplete(snapshot: Any): Boolean {
