@@ -226,6 +226,64 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
     }
 
     @Test
+    fun page() {
+        val wide = PageSize(1600, 2400)
+        val tall = PageSize(3200, 9600)
+        val sized = pass.replace("//!COMPUTE", "//!WIDTH HOOKED.w 4800 PAGE.w / *\n//!HEIGHT HOOKED.h 4800 PAGE.w / *\n//!COMPUTE")
+        val net = WgslNetwork.parse(sized)
+        assertTrue(net.usesPage)
+        assertEquals(192, net.plan(net.stages, 64, 1f, wide).result.width)
+        assertEquals(64, net.plan(net.stages, 64, 1f, tall).result.width)
+
+        val gated = WgslNetwork.parse(pass.replace("//!COMPUTE", "//!WHEN PAGE.h 4000 <\n//!COMPUTE"))
+        assertTrue(gated.usesPage)
+        assertEquals(1, gated.active(1f, wide).size)
+        assertEquals(0, gated.active(1f, tall).size)
+
+        assertTrue(!WgslNetwork.parse(pass).usesPage)
+        fails("PAGE in HALO", "//!HALO PAGE.w\n$pass")
+        fails("bare PAGE", pass.replace("//!COMPUTE", "//!WHEN PAGE\n//!COMPUTE"))
+
+        val saved = WgslNetwork.parse(
+            pass.replace("//!COMPUTE", "//!SAVE PAGE\n//!COMPUTE") +
+                pass.replace("//!COMPUTE", "//!WIDTH PAGE.w\n//!COMPUTE")
+        )
+        assertTrue(!saved.usesPage)
+        assertEquals(64, saved.plan(saved.stages, 64, 1f, wide).result.width)
+        // Its pass skipped, the page doesn't show through.
+        assertTrue(runCatching { saved.plan(saved.stages.drop(1), 64, 1f, wide) }.isFailure)
+    }
+
+    @Test
+    fun paramsInSizes() {
+        val net = WgslNetwork.parse(
+            "//!PARAM target\n//!DEFAULT 200\n" + pass.replace(
+                "//!COMPUTE",
+                "//!WIDTH HOOKED.w target * PAGE.w /\n//!HEIGHT HOOKED.h target * PAGE.w /\n" +
+                    "//!WHEN PAGE.w target <\n//!COMPUTE"
+            )
+        )
+        val page = PageSize(100, 150)
+        fun width(target: Float) =
+            floatArrayOf(target).let { net.plan(net.active(1f, page, it), 64, 1f, page, it).result.width }
+        assertEquals(128, net.plan(net.active(1f, page), 64, 1f, page).result.width)
+        assertEquals(256, width(400f))
+        assertTrue(net.active(1f, page, floatArrayOf(100f)).isEmpty())
+        fails("an unknown param", pass.replace("//!COMPUTE", "//!WIDTH HOOKED.w target *\n//!COMPUTE"))
+    }
+
+    @Test
+    fun planSignature() {
+        val net = WgslNetwork.parse(
+            pass.replace("//!COMPUTE", "//!WHEN PAGE.w PAGE.h <\n//!COMPUTE") +
+                pass.replace("//!COMPUTE", "//!WHEN PAGE.w PAGE.h >=\n//!COMPUTE")
+        )
+        fun signature(page: PageSize) = net.plan(net.active(1f, page), 64, 1f, page).signature
+        assertTrue(signature(PageSize(100, 200)) != signature(PageSize(200, 100)))
+        assertEquals(signature(PageSize(100, 200)), signature(PageSize(300, 400)))
+    }
+
+    @Test
     fun rejects() {
         WgslNetwork.parse(pass)
         fails("empty", "")

@@ -97,16 +97,19 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
 
     val params: List<Param> get() = network.params
 
-    // Replaced, never written: the render thread reads it unlocked.
+    // Replaced, never written.
     @Volatile
-    private var values = network.defaults()
+    private var latest = network.defaults()
+
+    // Render thread only, so it can't change between sizing a tile and running it.
+    private var values = latest
 
     private fun indexOf(name: String): Int =
         network.params.indexOfFirst { it.name == name }.also {
             require(it >= 0) { "$label: no //!PARAM $name" }
         }
 
-    operator fun get(name: String): Float = values[indexOf(name)]
+    operator fun get(name: String): Float = latest[indexOf(name)]
 
     /**
      * Any thread. Redoes what the filter made, rebuilding its pipelines.
@@ -119,29 +122,35 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         require(!value.isNaN()) { "$label: $name is NaN" }
         val v = network.params[i].coerce(value)
         synchronized(this) {
-            if (values[i] == v) return
-            val changed = values.copyOf().also { it[i] = v }
+            if (latest[i] == v) return
+            val changed = latest.copyOf().also { it[i] = v }
             network.halo(network.stages, changed)
-            values = changed
+            latest = changed
         }
-        WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) { onUpdate?.invoke() }
+        WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) {
+            values = latest
+            onUpdate?.invoke()
+        }
     }
 
     /**
      * Runs the network once on a blank [TEST_SIDE]-pixel tile, so a shader the device rejects
      * fails here, with the device's message, not as [supported] going false on first use. Call
-     * before giving it to a viewer. Does nothing without WebGPU.
+     * before giving it to a viewer. Does nothing without WebGPU, or for a filter whose `//!WHEN`
+     * accepts none of [TEST_PAGES].
      *
      * @throws IllegalArgumentException with the device's message.
      */
     suspend fun validate() {
         if (!WebGpuRenderer.isAvailable) return
-        val scale = TEST_SCALES.firstOrNull { applies(it) } ?: return
         val error = withContext(WebGpuRenderer.dispatcher) {
+            val (page, scale) = TEST_PAGES.firstNotNullOfOrNull { page ->
+                TEST_SCALES.firstOrNull { applies(it, page) }?.let { page to it }
+            } ?: return@withContext null
             ErrorScopes.pumpingEvents {
                 forgetReplacedDevice()
                 try {
-                    testRun(scale).also { error ->
+                    testRun(scale, page).also { error ->
                         if (error != null) pipelines.values.forEach { ComputePipelines.evict(it) }
                     }
                 } finally {
@@ -153,9 +162,9 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
     }
 
     /** The first error building and running [pageScale]'s passes, or null. */
-    private suspend fun testRun(pageScale: Float): String? {
+    private suspend fun testRun(pageScale: Float, page: PageSize): String? {
         val plan = try {
-            network.plan(info(pageScale).active, TEST_SIDE, pageScale)
+            network.plan(info(pageScale, page).active, TEST_SIDE, pageScale, page, values)
         } catch (e: IllegalArgumentException) {
             return e.message
         }
@@ -214,7 +223,8 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
     private var failed = false
 
     private class ScaleInfo(
-        val active: List<WgslNetwork.Stage>, val usable: Boolean, val scale: Float, val halo: Int
+        val active: List<WgslNetwork.Stage>, val usable: Boolean, val scale: Float, val halo: Int,
+        val grid: Int,
     )
 
     /**
@@ -222,25 +232,35 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
      * pass's output, or a non-square result, leaves the filter out at that scale, not failed for
      * good. Cached: asked for every tile.
      */
-    private fun info(pageScale: Float): ScaleInfo {
-        // The halo depends on them.
+    private fun info(pageScale: Float, page: PageSize? = null): ScaleInfo {
         val values = values
         if (values !== infosValues) {
             infos.clear()
             infosValues = values
         }
-        infos[pageScale]?.let { return it }
-        val active = network.active(pageScale)
-        var found = ScaleInfo(active, false, 1f, 0)
+        val sized = page ?: WgslNetwork.NOMINAL_PAGE
+        val key = pageScale to sized.takeIf { usesPage }
+        infos[key]?.let { return it }
+        val active = network.active(pageScale, sized, values)
+        var found = ScaleInfo(active, false, 1f, 0, 1)
         if (active.isNotEmpty()) {
             try {
-                val result = network.plan(active, REFERENCE_SIDE, pageScale).result
+                val plan = network.plan(active, REFERENCE_SIDE, pageScale, sized, values)
+                // By growth, as a fixed offset (`HOOKED.w 16 -`) is no fraction.
+                val twice = network.plan(active, 2 * REFERENCE_SIDE, pageScale, sized, values)
+                val result = plan.result
                 require(result.width == result.height) {
                     "writes ${result.width}x${result.height}, which is not square"
                 }
                 found = ScaleInfo(
                     active, true, result.width.toFloat() / REFERENCE_SIDE,
-                    network.halo(active, values)
+                    network.halo(active, values),
+                    plan.steps.zip(twice.steps).maxOf { (a, b) ->
+                        maxOf(
+                            gridOf(b.width - a.width, REFERENCE_SIDE),
+                            gridOf(b.height - a.height, REFERENCE_SIDE),
+                        )
+                    },
                 )
             } catch (e: IllegalArgumentException) {
                 Log.w(TAG, "$label left out at scale $pageScale", e)
@@ -248,38 +268,50 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         }
         // Scale varies continuously in a pinch; unbounded, this grows all session.
         if (infos.size >= MAX_INFOS) infos.clear()
-        infos[pageScale] = found
+        infos[key] = found
         return found
     }
 
-    private val infos = HashMap<Float, ScaleInfo>()
+    private val infos = HashMap<Pair<Float, PageSize?>, ScaleInfo>()
     private var infosValues: FloatArray? = null
 
-    private class KeptPlan(val size: Int, val scale: Float, val plan: WgslNetwork.Plan)
+    private class KeptPlan(
+        val size: Int, val scale: Float, val page: PageSize, val values: FloatArray,
+        val plan: WgslNetwork.Plan,
+    )
 
     /** [info]'s passes sized for a [size]-square input; caches the last. */
-    private fun planFor(size: Int, pageScale: Float): WgslNetwork.Plan {
-        lastPlan?.let { if (it.size == size && it.scale == pageScale) return it.plan }
-        val plan = network.plan(info(pageScale).active, size, pageScale)
-        lastPlan = KeptPlan(size, pageScale, plan)
+    private fun planFor(size: Int, pageScale: Float, page: PageSize?): WgslNetwork.Plan {
+        val sized = page ?: WgslNetwork.NOMINAL_PAGE
+        lastPlan?.let {
+            if (it.size == size && it.scale == pageScale && it.values === values &&
+                (!usesPage || it.page == sized)
+            ) return it.plan
+        }
+        val plan = network.plan(info(pageScale, page).active, size, pageScale, sized, values)
+        lastPlan = KeptPlan(size, pageScale, sized, values, plan)
         return plan
     }
 
     private var lastPlan: KeptPlan? = null
 
-    override fun applies(pageScale: Float) = info(pageScale).usable
+    override val usesPage: Boolean get() = network.usesPage
 
-    override fun scale(pageScale: Float) = info(pageScale).scale
+    override fun applies(pageScale: Float, page: PageSize?) = info(pageScale, page).usable
 
-    override fun outputSize(size: Int, pageScale: Float) =
-        if (info(pageScale).usable) planFor(size, pageScale).result.width else size
+    override fun scale(pageScale: Float, page: PageSize?) = info(pageScale, page).scale
 
-    override fun halo(pageScale: Float) = info(pageScale).halo
+    override fun outputSize(size: Int, pageScale: Float, page: PageSize?) =
+        if (info(pageScale, page).usable) planFor(size, pageScale, page).result.width else size
 
-    override fun fits(size: Int, pageScale: Float): Boolean {
-        if (!info(pageScale).usable) return false
+    override fun halo(pageScale: Float, page: PageSize?) = info(pageScale, page).halo
+
+    override fun grid(pageScale: Float, page: PageSize?) = info(pageScale, page).grid
+
+    override fun fits(size: Int, pageScale: Float, page: PageSize?): Boolean {
+        if (!info(pageScale, page).usable) return false
         return try {
-            val plan = planFor(size, pageScale)
+            val plan = planFor(size, pageScale, page)
             plan.result.width == plan.result.height && memoryError(plan) == null
         } catch (e: IllegalArgumentException) {
             // Size expressions fail for this size and scale.
@@ -297,21 +329,22 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         }]${values.joinToString(",", "(", ")")}"
     }
 
-    override fun prepare(input: GPUTextureView, size: Int, pageScale: Float) =
-        prepare(input, size, pageScale, false)
+    override fun prepare(input: GPUTextureView, size: Int, pageScale: Float, page: PageSize?) =
+        prepare(input, size, pageScale, page, false)
 
-    override fun prepareProbe(input: GPUTextureView, size: Int, pageScale: Float) =
-        prepare(input, size, pageScale, true)
+    override fun prepareProbe(input: GPUTextureView, size: Int, pageScale: Float, page: PageSize?) =
+        prepare(input, size, pageScale, page, true)
 
     private fun prepare(
         input: GPUTextureView,
         size: Int,
         pageScale: Float,
+        page: PageSize?,
         probing: Boolean
     ): FilterOutput {
         check(!failed) { "$label unavailable" }
         try {
-            val plan = planFor(size, pageScale)
+            val plan = planFor(size, pageScale, page)
             forgetReplacedDevice()
             var t = textures
             val values = values
@@ -333,8 +366,10 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
 
     override val name: String get() = label
 
-    override fun inputsKey(images: List<Image>, pageScale: Float): Any? =
-        if (info(pageScale).active.any { it.readsStores }) resultsKey(images, values) else null
+    override fun inputsKey(images: List<Image>, pageScale: Float): Any? {
+        val stages = if (usesPage) network.stages else info(pageScale).active
+        return if (stages.any { it.readsStores }) resultsKey(images, values) else null
+    }
 
     /**
      * The pre-passes as text, with their stores: another filter with the same, in any file, shares
@@ -826,19 +861,27 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
     companion object {
         private const val TAG = "ImageFilterWgsl"
 
-        /** Far above any block's need; bounds a bad file. */
-        private const val MAX_TEXTURE_BYTES = 256L shl 20
+        /** Bounds a bad file; the largest networks need 512MB at 256px blocks. */
+        private val MAX_TEXTURE_BYTES: Long get() = maxOf(256L shl 20, BUDGET_BYTES)
 
         /** Input side [scale] is measured at. */
         private const val REFERENCE_SIDE = 1024
 
         /** Scales [info] caches. */
-        private const val MAX_INFOS = 8
+        private const val MAX_INFOS = 32
 
         /** [validate] runs at the first of these the network applies at. */
         private val TEST_SCALES = floatArrayOf(1f, 2f, 0.5f)
 
-        private const val TEST_SIDE = 16
+        private val TEST_PAGES = listOf(
+            WgslNetwork.NOMINAL_PAGE,
+            PageSize(512, 768),
+            PageSize(4096, 6144),
+            PageSize(1536, 1024),
+        )
+
+        /** A 1/[MAX_GRID] scale leaves one texel. */
+        private const val TEST_SIDE = MAX_GRID
 
         /** Pre-pass results held, across every filter: a long strip shows a dozen pages. */
         private const val MAX_SHARED_RESULTS = 32

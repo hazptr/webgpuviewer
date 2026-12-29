@@ -71,7 +71,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
  * All levels together: 96MB per GB of the device's memory (to the nearest power of two, 0.25 to 8, as a
  * browser reports it), max 512MB; else 256MB.
  */
-private val BUDGET_BYTES: Long by lazy {
+internal val BUDGET_BYTES: Long by lazy {
     val kb = try {
         File("/proc/meminfo").useLines { lines ->
             lines.firstOrNull { it.startsWith("MemTotal:") }
@@ -95,7 +95,7 @@ private class Level(
     val image: Image,
     val signature: String,
     val version: Int,
-    val k: Int,
+    val k: Float,
     val blockSize: Int,
     val mipmap: Mipmap,
     val columns: Int,
@@ -108,7 +108,7 @@ private class Level(
     val slots = HashMap<Int, Slot>()
 
     /** Blocks per tile side. */
-    val blocksPerTile: Int get() = mipmap.tilesize / (k * blockSize)
+    val blocksPerTile: Int get() = mipmap.tilesize / (k * blockSize).toInt()
 }
 
 /** One allocated tile of a level. */
@@ -121,15 +121,35 @@ private class Slot(val level: Level, val column: Int, val row: Int, val bytes: L
 }
 
 internal class BlockGeometry(
-    /** Output texels per image pixel. */
-    val k: Int,
+    /** Output texels per image pixel, in [MAX_GRID]ths. */
+    val k: Float,
     /** Image pixels read around a block. */
     val halo: Int,
     /** Input block side with halo, in pixels. */
     val side: Int,
     /** Output block side, in image pixels. */
     val blockSize: Int,
-)
+) {
+    val blockTexels: Int get() = (k * blockSize).toInt()
+}
+
+/** [halo], grown until each input is on its grid and the result on whole texels; null if never. */
+internal fun alignedHalo(halo: Int, scales: List<Float>, grids: List<Int>): Int? {
+    // Each filter's input per image pixel, over its grid; last, the result's.
+    val steps = ArrayList<Double>()
+    var k = 1.0
+    for (i in scales.indices) {
+        steps.add(k / grids[i])
+        k *= scales[i]
+    }
+    steps.add(k)
+    fun aligned(size: Int) = steps.all { size * it % 1.0 == 0.0 }
+    if (!aligned(MAX_GRID)) return null
+    // Ends by the next multiple of [MAX_GRID].
+    var grown = halo
+    while (!aligned(grown)) grown++
+    return grown
+}
 
 /**
  * Image filters. Their output is kept as another level of the image, [k] times its size, filled a block
@@ -175,7 +195,9 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     val isActive: Boolean get() = !broken && filters.any { it.supported }
 
     private fun running(): List<ImageFilter> =
-        if (broken) emptyList() else filters.filter { it.supported && it.applies(BASE_SCALE) }
+        if (broken) emptyList()
+        // [stages] asks [ImageFilter.usesPage] ones per image.
+        else filters.filter { it.supported && (it.usesPage || it.applies(BASE_SCALE)) }
 
     fun runsAt() = running().isNotEmpty()
 
@@ -185,28 +207,42 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     fun signature() =
         running().joinToString("|") { it.signature(BASE_SCALE) }
 
-    private fun scale() =
-        running().fold(1f) { product, f -> product * f.scale(BASE_SCALE) }
+    private fun stages(image: Image) =
+        filterStages(running(), BASE_SCALE, PageSize(image.width, image.height))
+
+    fun runsOn(image: Image, blockSize: Int) = try {
+        geometry(image, blockSize, exact = true) != null
+    } catch (e: IllegalStateException) {
+        false
+    }
+
+    /** Equal for images one [ready] serves. */
+    private fun buildKey(image: Image, stages: List<FilterStage>): List<Any?> =
+        stages.mapTo(arrayListOf<Any?>(image.mipmaps.firstOrNull()?.format)) { s ->
+            s.page.takeIf { s.filter.usesPage }
+        }
+
+    fun needApart(images: List<Image>) = images.distinctBy { buildKey(it, stages(it)) }.size > 1
 
     /**
      * Image pixels needed around a block, from the last filter back: each one's
      * halo plus what later ones need, in its input pixels.
      */
-    private fun halo(): Int {
+    private fun halo(stages: List<FilterStage>): Int {
         var margin = 0
-        for (f in running().asReversed()) {
-            margin = f.halo(BASE_SCALE) + ceil(margin / f.scale(BASE_SCALE)).toInt()
+        for (s in stages.asReversed()) {
+            margin = s.filter.halo(BASE_SCALE, s.page) + ceil(margin / s.scale).toInt()
         }
         return margin
     }
 
-    private fun fitsInput(size: Int): Boolean {
+    private fun fitsInput(stages: List<FilterStage>, size: Int): Boolean {
         if (size > WebGpuRenderer.maxTextureDimension2D) return false
         var side = size
         return try {
-            for (f in running()) {
-                if (!f.fits(side, BASE_SCALE)) return false
-                side = f.outputSize(side, BASE_SCALE)
+            for (s in stages) {
+                if (!s.filter.fits(side, BASE_SCALE, s.page)) return false
+                side = s.filter.outputSize(side, BASE_SCALE, s.page)
             }
             true
         } catch (e: IllegalArgumentException) {
@@ -214,27 +250,42 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         }
     }
 
-    private fun outputSide(size: Int) =
-        running().fold(size) { side, f -> f.outputSize(side, BASE_SCALE) }
+    private fun outputSide(stages: List<FilterStage>, size: Int) =
+        stages.fold(size) { side, s -> s.filter.outputSize(side, BASE_SCALE, s.page) }
 
     /**
      * Null where nothing runs. Throws if the chain can't run on [blockSize] blocks: such filters go in
-     * [TilesFilterChain].
+     * [TilesFilterChain]. Falls back to smaller blocks unless [exact].
      */
-    fun geometry(blockSize: Int = this.blockSize): BlockGeometry? {
-        if (!runsAt()) return null
-        val names = names().joinToString(", ")
-        val scale = scale()
-        val k = scale.toInt()
-        check(k >= 1 && k.toFloat() == scale) { "ImageFilterChain [$names]: scale $scale is not a whole number" }
-        val halo = halo()
-        val side = blockSize + 2 * halo
+    fun geometry(image: Image, blockSize: Int = this.blockSize, exact: Boolean = false): BlockGeometry? {
+        val stages = stages(image)
+        if (stages.isEmpty()) return null
+        val names = stages.joinToString(", ") { it.filter.name }
+        val k = stages.fold(1f) { product, s -> product * s.scale }
+        val halo = alignedHalo(
+            halo(stages), stages.map { it.scale }, stages.map { it.filter.grid(BASE_SCALE, it.page) }
+        )
+        checkNotNull(halo) {
+            "ImageFilterChain [$names]: scale $k doesn't line up between blocks; use whole numbers, " +
+                    "or fractions over a power of two up to $MAX_GRID, times any a later filter's passes are at"
+        }
+        val size = if (exact) blockSize else {
+            BLOCK_SIZES.lastOrNull { it <= blockSize && fitsInput(stages, it + 2 * halo) } ?: blockSize
+        }
+        val side = size + 2 * halo
         check(
-            fitsInput(side)
+            fitsInput(stages, side)
         ) { "ImageFilterChain [$names]: cannot run on a ${side}px block" }
-        val out = outputSide(side)
-        check(out == k * side) { "ImageFilterChain [$names]: a ${side}px block gives ${out}px, not ${k * side}px" }
-        return BlockGeometry(k, halo, side, blockSize)
+        val out = outputSide(stages, side)
+        check(out.toFloat() == k * side) { "ImageFilterChain [$names]: a ${side}px block gives ${out}px, not ${k * side}px" }
+        return BlockGeometry(k, halo, side, size)
+    }
+
+    /** In texels: whole blocks, so none straddles two tiles. 0 if none fits. */
+    fun levelTile(geometry: BlockGeometry): Int {
+        val blockTexels = geometry.blockTexels
+        val most = min(WebGpuRenderer.maxTextureDimension2D, max(MAX_LEVEL_TILE, blockTexels))
+        return most / blockTexels * blockTexels
     }
 
     private val levels = HashMap<Image, Level>()
@@ -254,8 +305,8 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
      */
     fun level(image: Image): Mipmap? {
         forgetReplacedDevice()
-        val geometry = geometry() ?: return null
         val base = image.mipmaps.firstOrNull() ?: return null
+        val geometry = geometry(image) ?: return null
         val signature = signature()
 
         var entry = levels[image]
@@ -269,19 +320,17 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         if (entry == null) {
             val k = geometry.k
             val blockSize = geometry.blockSize
-            val blockTexels = k * blockSize
-            // Whole blocks per tile, so a block never straddles two.
-            val most = min(WebGpuRenderer.maxTextureDimension2D, max(MAX_LEVEL_TILE, blockTexels))
-            val tilesize = most / blockTexels * blockTexels
+            val blockTexels = geometry.blockTexels
+            val tilesize = levelTile(geometry)
             check(tilesize >= blockTexels) {
                 "ImageFilterChain [${names().joinToString(", ")}]: a ${blockTexels}px block exceeds the texture limit"
             }
             entry = Level(
                 image, signature, image.contentVersion, k, blockSize,
                 Mipmap.writable(
-                    k * base.width,
-                    k * base.height,
-                    k.toFloat(),
+                    ceil(k * base.width).toInt(),
+                    ceil(k * base.height).toInt(),
+                    k,
                     tilesize,
                     base.format
                 ),
@@ -561,6 +610,8 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     private var inputFormat = 0
     private var prepared: FilterOutput? = null
 
+    private var preparedKey: List<Any?> = emptyList()
+
     private fun forgetReplacedDevice() {
         val device = device
         if (builtOn != null && builtOn !== device) {
@@ -579,15 +630,16 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     }
 
     /**
-     * Builds the block input, in [format], and binds each filter to the previous one's output. False if
-     * nothing runs, or a filter can't be built, which sets [broken] unless [probing].
+     * False if nothing runs on [image], or a filter can't be built, which sets [broken] unless
+     * [probing].
      */
     fun ready(
-        format: Int,
+        image: Image,
         blockSize: Int = this.blockSize,
         probing: Boolean = false
     ): Boolean {
-        val geometry = geometry(blockSize) ?: return false
+        val format = image.mipmaps.firstOrNull()?.format ?: return false
+        val geometry = geometry(image, blockSize, exact = probing) ?: return false
         prepared = null
         return try {
             forgetReplacedDevice()
@@ -614,16 +666,18 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             var view = inputView!!
             var side = size
             var out: FilterOutput? = null
-            for (f in running()) {
+            val stages = stages(image)
+            for (s in stages) {
                 out = if (probing) {
-                    f.prepareProbe(view, side, BASE_SCALE)
+                    s.filter.prepareProbe(view, side, BASE_SCALE, s.page)
                 } else {
-                    f.prepare(view, side, BASE_SCALE)
+                    s.filter.prepare(view, side, BASE_SCALE, s.page)
                 }
                 view = out.view
-                side = f.outputSize(side, BASE_SCALE)
+                side = s.filter.outputSize(side, BASE_SCALE, s.page)
             }
             prepared = out
+            preparedKey = buildKey(image, stages)
             out != null
         } catch (e: Exception) {
             if (probing) {
@@ -640,8 +694,8 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     class Filled(val made: Int, val commit: () -> Unit)
 
     /**
-     * Encodes up to [limit] of the unmade blocks under [rect], after [ready]. The first pass writes
-     * [timestamps].
+     * Encodes up to [limit] of the unmade blocks under [rect], after [ready]; none if that was for an
+     * image needing another build. The first pass writes [timestamps].
      *
      * Marks nothing: call [Filled.commit] after submit, so an unsubmitted buffer leaves them to be remade.
      */
@@ -653,18 +707,20 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         limit: Int = Int.MAX_VALUE,
     ): Filled {
         val entry = levels[image]
-        val geometry = geometry()
+        val geometry = geometry(image)
+        val stages = stages(image)
         val output = prepared
         val input = inputTexture
         val inputView = inputView
         if (entry == null || geometry == null || output == null || input == null || inputView == null ||
-            entry.blockSize != geometry.blockSize || inputSize != geometry.side
+            entry.blockSize != geometry.blockSize || inputSize != geometry.side ||
+            preparedKey != buildKey(image, stages)
         ) {
             return Filled(0) {}
         }
         val k = geometry.k
         val halo = geometry.halo
-        val blockTexels = k * geometry.blockSize
+        val blockTexels = geometry.blockTexels
         val tilesize = entry.mipmap.tilesize
         // Skips blocks whose tile isn't [reserve]d.
         val todo = blocksIn(entry, rect).filter { i ->
@@ -673,7 +729,6 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             val py = i / entry.columns * blockTexels
             entry.mipmap.isAllocated(px / tilesize, py / tilesize)
         }.take(limit)
-        val running = running()
 
         Hdr.cuttingTiles = true
         try {
@@ -684,7 +739,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
                     encoder, image, column, row, geometry, input, inputView,
                     if (n == 0) timestamps else null,
                 )
-                encodeFilters(encoder, running, image, column, row, geometry)
+                encodeFilters(encoder, stages, image, column, row, geometry)
 
                 val px = column * blockTexels
                 val py = row * blockTexels
@@ -715,7 +770,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
                         1f
                     )
                     write.setScissorRect(x0, y0, width, height)
-                    encodeWrite(write, target.format, output.view, x0, y0, k * halo)
+                    encodeWrite(write, target.format, output.view, x0, y0, (k * halo).toInt())
                 } finally {
                     write.endAndRelease()
                 }
@@ -725,7 +780,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         }
 
         // A filter failing in encode leaves these unmade.
-        val made = running.all { it.supported }
+        val made = stages.all { it.filter.supported }
         return Filled(todo.size) {
             if (made) todo.forEach { entry.filled[it] = true }
         }
@@ -734,7 +789,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     /** Block ([column], [row]) plus halo at 1:1, edges extended so the network sees no blank. */
     private fun encodeFilters(
         encoder: GPUCommandEncoder,
-        running: List<ImageFilter>,
+        stages: List<FilterStage>,
         image: Image,
         column: Int,
         row: Int,
@@ -748,13 +803,13 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             base.height.toFloat(),
             BASE_SCALE,
             1f,
-            (geometry.k * geometry.blockSize).toFloat(),
+            geometry.blockTexels.toFloat(),
             0,
             listOf(image),
         )
-        for (f in running) {
-            f.encode(encoder, placement)
-            placement = placement.scaled(f.scale(BASE_SCALE))
+        for (s in stages) {
+            s.filter.encode(encoder, placement)
+            placement = placement.scaled(s.scale)
         }
     }
 
@@ -791,6 +846,8 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             val y =
                 (-originY + base.height / 2f - side / 2f) / side - image.offsetY / side - WebGpuRenderer.offsetY
             val h = halo.toFloat()
+            // The level's last texel can overhang the image.
+            val far = h + ceil(1f / geometry.k)
             RenderPage.render(
                 draw,
                 image,
@@ -799,7 +856,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
                 y,
                 1f,
                 firstStep,
-                Extend(h, h, h, h),
+                Extend(left = h, top = h, right = far, bottom = far),
                 true,
             )
         } finally {
@@ -819,11 +876,11 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
     ): Boolean {
         val base = image.mipmaps.firstOrNull() ?: return false
         val geometry = try {
-            geometry(blockSize)
+            geometry(image, blockSize, exact = true)
         } catch (e: IllegalStateException) {
             null
         } ?: return false
-        if (!ready(base.format, blockSize, probing = true)) return false
+        if (!ready(image, blockSize, probing = true)) return false
         val output = prepared ?: return false
         Hdr.cuttingTiles = true
         try {
@@ -831,9 +888,9 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
         } finally {
             Hdr.cuttingTiles = false
         }
-        encodeFilters(encoder, running(), image, 0, 0, geometry)
+        encodeFilters(encoder, stages(image), image, 0, 0, geometry)
         // A real block's write too, or a probed size reads as cheaper than the one in use.
-        val texels = geometry.k * blockSize
+        val texels = geometry.blockTexels
         val target = probeTarget(texels, base.format)
         val write = encoder.beginRenderPass(
             GPURenderPassDescriptor(
@@ -846,7 +903,7 @@ internal class ImageFilterChain(private val onChange: () -> Unit) {
             )
         )
         try {
-            encodeWrite(write, base.format, output.view, 0, 0, geometry.k * geometry.halo)
+            encodeWrite(write, base.format, output.view, 0, 0, (geometry.k * geometry.halo).toInt())
         } finally {
             write.endAndRelease()
         }

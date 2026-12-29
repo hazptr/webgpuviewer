@@ -60,7 +60,8 @@ override radius: u32 = 2u;
   sets the value. A type that doesn't match fails the filter if a value doesn't convert.
 - A new value rebuilds the pipelines of the passes that declare it. Other overrides are left
   alone.
-- In expressions, params are allowed only in `//!HALO`.
+- Expressions can use them by name, so one can set a size, a scale or a halo. A param that only
+  does that still needs its `override`.
 
 ## Image filters
 
@@ -110,30 +111,54 @@ values in use. Too small, and seams show on the block grid.
 | Directive | Meaning |
 |---|---|
 | `//!WIDTH expr` / `//!HEIGHT expr` | The output's size; `HOOKED.w` / `HOOKED.h` by default. `HOOKED.w 2 *` for a 2× upscaler. |
-| `//!WHEN expr` | Runs only when nonzero, with `HOOKED.w` 256 ÷ page scale and `OUTPUT.w` 256. As an image filter, whose output serves every zoom, it's asked once, as at 100%. The file is test-run at the first of scale 1, 2 and 0.5 it runs at. |
+| `//!WHEN expr` | Runs only when nonzero, with `HOOKED.w` 256 ÷ page scale and `OUTPUT.w` 256. As an image filter, whose output serves every zoom, it's asked as at 100%: once, or per image if it uses `PAGE`. The file is test-run at the first of scale 1, 2 and 0.5 it runs at, on a 1024×1536 page, else 512×768, 4096×6144 or 1536×1024; if it runs on none, it isn't tested. |
 | `//!COMPUTE bw bh [tx ty]` | Output pixels per workgroup; `@workgroup_size`'s by default (one per invocation). Threads, if given, are ignored: `@workgroup_size` sets them. Only compute passes are supported. |
 | `//!HOOK MAIN` | Accepted (`MAIN` or `RGB`), for mpv; does nothing, as there's only one place a pass runs. |
 | `//!COMPONENTS n` | Accepted (1 to 4), for mpv; does nothing. |
 
-The output must be square. As an image filter it must also be a whole multiple of the input
-(1×, 2×, 3×...), or it's skipped; as a tile filter, any multiple works, shrinking too. The file
-is only checked for square.
+The output must be square. As a tile filter, any multiple of the input works. As an image filter
+the multiple must be in 64ths, so that neighbouring blocks meet: 2×, 1.5×, 1.25×, 0.5×, down to
+1/64×, but not 4/3× or 1.2×. With several image filters, that goes for their product after each
+one, and the denominators multiply: 1.5× twice is in quarters. Where it doesn't fit, the page's
+tiles are left blank and the reason is logged. The file is only checked for square.
+
+The app widens the halo to suit a fraction. A pass in between, such as one a third the size, is
+yours to line up: `hook.origin` says where its input starts.
+
+A pass at 1/2, 1/4 and so on, in a filter after a fractional one, multiplies the denominator too: after
+181/64×, one at 1/2 is in 128ths, and doesn't fit. Put such a filter first, or round to a coarser
+fraction, such as 32nds.
+
+`//!WIDTH` and `//!HEIGHT` for a page about 4800 pixels wide, to the nearest 64th below, and a pass
+for smaller pages only:
+
+```wgsl
+//!WIDTH HOOKED.w 4800 64 * PAGE.w / * 64 /
+//!HEIGHT HOOKED.h 4800 64 * PAGE.w / * 64 /
+//!WHEN PAGE.w 4000 <
+```
 
 ### Expressions
 
 mpv's reverse Polish notation, space-separated: numbers, names, and
 `! + - * / % > < >= <= == != && || ?` (`c a b ?` is `a` if `c` is nonzero, else `b`).
-`HOOKED.w 2 *` doubles the width; `radius 2 * 1 +` is twice the radius plus one.
+`HOOKED.w 2 *` doubles the width; `radius 2 * 1 +` is twice the radius plus one. In `//!WIDTH` and
+`//!HEIGHT`, `/` drops the fraction: multiply first, or by a decimal, as in `HOOKED.w 1.5 *`.
 
 `OUTPUT` is the size the result will be resized to, so `OUTPUT.w HOOKED.w /` is the page scale.
 In `//!WHEN` those are for a nominal 256-pixel tile: ratios mean something, absolute sizes don't.
+
+`PAGE` is the whole image the filter is given, in pixels, after the image filters before it, uncropped.
+`HOOKED` is only a block of it. What runs, and its scale, may then differ from page to page, and
+between the two images of a spread. As a tile filter it's the same at every zoom, counts the image
+filters too, and a spread's two images share the larger's.
 
 Which names each takes:
 
 | Directive | Names |
 |---|---|
-| `//!WIDTH` / `//!HEIGHT` | `NAME.w` and `NAME.h` of `HOOKED`, `OUTPUT` or an earlier pass's `//!SAVE`. No params. |
-| `//!WHEN` | `HOOKED.w`, `HOOKED.h`, `OUTPUT.w` and `OUTPUT.h` only. |
+| `//!WIDTH` / `//!HEIGHT` | `NAME.w` and `NAME.h` of `HOOKED`, `OUTPUT`, `PAGE` or an earlier pass's `//!SAVE`, and params. |
+| `//!WHEN` | `HOOKED.w`, `HOOKED.h`, `OUTPUT.w`, `OUTPUT.h`, `PAGE.w`, `PAGE.h` and params. |
 | `//!HALO` | Params only. |
 
 ### Pre-passes
@@ -229,7 +254,7 @@ The same file can run two ways, as the app chooses:
 
 - **Image filter** (`ImageViewerState.imageFilters`): over the whole image, in blocks, once, as
   at 100% zoom. The output is kept as a level of the image, so it serves every zoom. Needs a
-  whole-number scale.
+  scale in 64ths. Left out where the page is shown at less than about 1/32 of that scale.
 - **Tile filter** (`ImageViewerState.tileFilters`): per high-quality tile, at the zoom shown, and
   kept only as long as the tile. Less memory, more work; any square scale.
 

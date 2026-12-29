@@ -20,6 +20,8 @@ internal class WgslNetwork(
     val prepasses: List<Stage> = emptyList(),
     /** What [prepasses] `//!STORE`, for later passes to read by name. */
     val stores: List<Store> = emptyList(),
+    /** The passes that run, and the scale, may differ by page. */
+    val usesPage: Boolean = false,
 ) {
 
     enum class Kind { Sampled, Storage, Sampler, Store }
@@ -99,19 +101,20 @@ internal class WgslNetwork(
         val slots: List<SlotSpec>,
         /** What the last pass to replace `HOOKED` wrote. */
         val result: Ref,
-    ) {
         /** Fixes the textures and bindings: a plan that matches needs nothing rebuilt. */
-        val signature: String
-            get() = steps.joinToString(",") { "${it.stage.name}:${it.width}x${it.height}" }
-    }
+        val signature: String,
+    )
 
-    /** The passes whose `//!WHEN` accepts a tile at page [scale]. */
-    fun active(scale: Float): List<Stage> {
-        val env = mapOf(
+    fun active(
+        scale: Float, page: PageSize = NOMINAL_PAGE, values: FloatArray = defaults()
+    ): List<Stage> {
+        val env = named(values) + mapOf(
             "HOOKED.w" to NOMINAL_TILE / scale.toDouble(),
             "HOOKED.h" to NOMINAL_TILE / scale.toDouble(),
             "OUTPUT.w" to NOMINAL_TILE.toDouble(),
             "OUTPUT.h" to NOMINAL_TILE.toDouble(),
+            "PAGE.w" to page.width.toDouble(),
+            "PAGE.h" to page.height.toDouble(),
         )
         // NaN, from a zero size, also rejects.
         return stages.filter { s ->
@@ -122,12 +125,15 @@ internal class WgslNetwork(
 
     fun defaults() = FloatArray(params.size) { params[it].default }
 
+    private fun named(values: FloatArray) =
+        params.indices.associate { params[it].name to values[it].toDouble() }
+
     /**
      * Input pixels of page around the tile needed: the most any of [active] reads, with [params] at
      * [values]. Throws if a `//!HALO` comes to less than 0 or more than [MAX_HALO].
      */
     fun halo(active: List<Stage>, values: FloatArray): Int {
-        val env = params.indices.associate { params[it].name to values[it].toDouble() }
+        val env = named(values)
         return active.maxOfOrNull { stage ->
             val expr = stage.halo ?: fileHalo ?: return@maxOfOrNull 0
             val halo = ceil(expr.eval(env))
@@ -142,14 +148,23 @@ internal class WgslNetwork(
      * Size [active] for a [side]-pixel square tile at page [scale], reusing each texture once its last
      * reader has run. Throws if a pass reads something unwritten, or none replaces `HOOKED`.
      */
-    fun plan(active: List<Stage>, side: Int, scale: Float): Plan {
+    fun plan(
+        active: List<Stage>, side: Int, scale: Float, page: PageSize = NOMINAL_PAGE,
+        values: FloatArray = defaults(),
+    ): Plan {
+        val params = named(values)
         val input = Ref(side, side, null, -1)
         val names = LinkedHashMap<String, Ref>().apply { put("HOOKED", input) }
         val steps = ArrayList<Step>()
         active.forEachIndexed { i, stage ->
-            val env = HashMap<String, Double>()
+            val env = HashMap(params)
             env["OUTPUT.w"] = side * scale.toDouble()
             env["OUTPUT.h"] = side * scale.toDouble()
+            // Else PAGE is a `//!SAVE`, unknown where its pass is skipped.
+            if (usesPage) {
+                env["PAGE.w"] = page.width.toDouble()
+                env["PAGE.h"] = page.height.toDouble()
+            }
             for ((name, ref) in names) {
                 env["$name.w"] = ref.width.toDouble()
                 env["$name.h"] = ref.height.toDouble()
@@ -189,7 +204,9 @@ internal class WgslNetwork(
                 resident.add(out)
             }
         }
-        return Plan(input, steps, slots, result)
+        // By index: `//!DESC` need not be unique.
+        val signature = steps.joinToString(",") { "${stages.indexOf(it.stage)}:${it.width}x${it.height}" }
+        return Plan(input, steps, slots, result, signature)
     }
 
     /**
@@ -290,6 +307,8 @@ fn ordered_to_float(u: u32) -> f32 {
          * is the page scale; an absolute size is this one's.
          */
         private const val NOMINAL_TILE = 256
+
+        val NOMINAL_PAGE = PageSize(1024, 1536)
 
         /** Hooks a pass may name; both mean the tile between draw and resize. */
         private val HOOKS = setOf("MAIN", "RGB")
@@ -554,6 +573,7 @@ fn ordered_to_float(u: u32) -> f32 {
             val saved = HashSet<String>()
             val stores = LinkedHashMap<String, Int>()
             val uniformStores = HashSet<String>()
+            var usesPage = false
             var ordinarySeen = false
             val built = drafts.mapIndexed { i, d ->
                 val name = d.desc ?: "pass$i"
@@ -666,12 +686,18 @@ fn ordered_to_float(u: u32) -> f32 {
                     "$name: a //!REDUCE pass's ${blockX}x$blockY block must be powers of two"
                 }
 
+                val page = { variable: String ->
+                    (variable == "PAGE.w" || variable == "PAGE.h").also { if (it) usesPage = true }
+                }
                 val sizes = { variable: String ->
                     val texture = variable.substringBefore('.')
-                    texture == "HOOKED" || texture == "OUTPUT" || texture in saved
+                    texture == "HOOKED" || texture == "OUTPUT" || texture in saved || page(variable) ||
+                            variable in paramDrafts
                 }
-                val nominal =
-                    { variable: String -> variable.startsWith("HOOKED.") || variable.startsWith("OUTPUT.") }
+                val nominal = { variable: String ->
+                    variable.startsWith("HOOKED.") || variable.startsWith("OUTPUT.") || page(variable) ||
+                            variable in paramDrafts
+                }
                 val save = d.save.takeIf { it != "HOOKED" }
                 require(save != "OUTPUT") { "$name: //!SAVE OUTPUT is the target's size, not a texture" }
                 val uncommented = COMMENT.replace(code, "")
@@ -704,7 +730,7 @@ fn ordered_to_float(u: u32) -> f32 {
             require(stages.isNotEmpty()) { "no pass runs per tile" }
             require(stages.any { it.save == null }) { "no pass is without //!SAVE, so nothing replaces HOOKED" }
             val storeList = stores.map { (name, bytes) -> Store(name, bytes, name in uniformStores) }
-            return WgslNetwork(stages, fileHalo?.let(::halo), params, prepasses, storeList).also {
+            return WgslNetwork(stages, fileHalo?.let(::halo), params, prepasses, storeList, usesPage).also {
                 // Catches a constant out of range; others are checked as values change.
                 it.halo(stages, it.defaults())
             }
