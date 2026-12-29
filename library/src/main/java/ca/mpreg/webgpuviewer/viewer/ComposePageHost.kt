@@ -153,6 +153,7 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
             renderers.clear()
         }
         this.state = state
+        state.windowVisible = windowVisibility == VISIBLE
         this.scope = scope
         this.parentComposition = parentComposition
         reachDirty = true
@@ -360,6 +361,13 @@ internal class ComposePageHost(context: Context) : FrameLayout(context) {
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         if (!isShown) state?.coveredBy = null
+    }
+
+    /** The app left, the screen off, or this detached. */
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // Not a state another host has bound since.
+        state?.takeIf { it.onReachChanged === wake }?.windowVisible = visibility == VISIBLE
     }
 
     /**
