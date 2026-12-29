@@ -336,6 +336,15 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     internal fun isOnScreen(page: ImagePage): Boolean = onScreenPages.any { it.covers(page) }
 
+    /** Whether the viewer's window shows, set by [ComposePageHost]. Pages stay on screen while it doesn't. */
+    @Volatile
+    internal var windowVisible = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) onScreenPages.forEach { it.cameOnScreen() }
+        }
+
     /** The pages either side of [onScreenPages], as of the last frame. Set after those. */
     @Volatile
     protected var nextPages: List<ImagePage> = emptyList()

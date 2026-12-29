@@ -385,6 +385,9 @@ open class ImagePage {
             shown.trySend(Unit)
         }
 
+        private val isSeen: Boolean
+            get() = isOnScreen && parent?.windowVisible == true
+
         private val _frameVersion = AtomicInteger()
 
         /** Incremented each time the animation frame changes. Used by the render cache to detect stale frames. */
@@ -441,7 +444,8 @@ open class ImagePage {
          *
          * Two images take turns: the next frame uploads into the hidden one while the other
          * shows, so a frame is never seen half-written and swaps in on time. Holds its frame
-         * while off screen, with the next one uploaded if the page is next to one on screen.
+         * while off screen, with the next one uploaded if the page is next to one on screen, and
+         * while the window is hidden.
          */
         @Synchronized
         fun animate(
@@ -537,12 +541,17 @@ open class ImagePage {
                     frame.close()
                 }
 
-                while (!isOnScreen) shown.receive()
-                // It may have arrived while this frame was prepared.
-                shownAt = maxOf(shownAt, cameOnScreenAt)
-                val due = shownAt + showFor
-                val wait = due - SystemClock.uptimeMillis()
-                if (wait > 0) delay(wait)
+                // Again after each wait: left meanwhile, it holds the frame shown and gives it its time on return.
+                var due: Long
+                while (true) {
+                    while (!isSeen) shown.receive()
+                    // It may have arrived while this frame was prepared.
+                    shownAt = maxOf(shownAt, cameOnScreenAt)
+                    due = shownAt + showFor
+                    val wait = due - SystemClock.uptimeMillis()
+                    if (wait <= 0) break
+                    delay(wait)
+                }
 
                 val shown = back
                 synchronized(this) {
