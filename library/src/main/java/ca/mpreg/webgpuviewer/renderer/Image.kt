@@ -645,13 +645,15 @@ class Image private constructor(
         }
 
         companion object {
-            /** All [width] x [height] texels, [scale] times over at normalised ([x], [y]). */
-            fun whole(dst: GPUTexture, x: Float, y: Float, scale: Float, width: Int, height: Int) =
-                Placement(
-                    scale * x * dst.width, scale * y * dst.height, scale * width, scale * height,
-                    0f, 0f, width.toFloat(), height.toFloat(),
-                    width.toFloat(), height.toFloat(),
-                )
+            /** [width] x [height] texels, [scale] times over at normalised ([x], [y]). */
+            fun whole(
+                dst: GPUTexture, x: Float, y: Float, scale: Float, width: Float, height: Float,
+                contentWidth: Float, contentHeight: Float,
+            ) = Placement(
+                scale * x * dst.width, scale * y * dst.height, scale * width, scale * height,
+                0f, 0f, width, height,
+                contentWidth, contentHeight,
+            )
         }
     }
 
@@ -711,18 +713,23 @@ class Image private constructor(
         val quad = mipmap.getQuad(vx, vy)
         val levelScale = scale / mipmap.scale
 
+        // The level's size is rounded up.
+        val levelWidth = if (source != null) this.width * source.scale else mipmap.width.toFloat()
+        val levelHeight = if (source != null) this.height * source.scale else mipmap.height.toFloat()
         // Image texels in the window: two tiles, or the rest of the level.
-        val width = min(mipmap.width - quad.x, 2 * mipmap.tilesize)
-        val height = min(mipmap.height - quad.y, 2 * mipmap.tilesize)
+        val width = min(levelWidth - quad.x, 2f * mipmap.tilesize)
+        val height = min(levelHeight - quad.y, 2f * mipmap.tilesize)
         val whole = Placement.whole(
             dst,
             (0.5f / scale + adjustedX) * mipmap.scale +
-                (quad.x - 0.5f * mipmap.width) / dst.width,
+                (quad.x - 0.5f * levelWidth) / dst.width,
             (0.5f / scale + adjustedY) * mipmap.scale +
-                (quad.y - 0.5f * mipmap.height) / dst.height,
+                (quad.y - 0.5f * levelHeight) / dst.height,
             levelScale,
             width,
             height,
+            ceil(width),
+            ceil(height),
         )
 
         return MipMapForDraw(
@@ -734,8 +741,8 @@ class Image private constructor(
                 Extend(
                     left = if (quad.x == 0) extend.left else 0f,
                     top = if (quad.y == 0) extend.top else 0f,
-                    right = if (quad.x + width >= mipmap.width) extend.right else 0f,
-                    bottom = if (quad.y + height >= mipmap.height) extend.bottom else 0f,
+                    right = if (quad.x + width >= levelWidth) extend.right else 0f,
+                    bottom = if (quad.y + height >= levelHeight) extend.bottom else 0f,
                 )
             ),
             levelScale,
@@ -793,8 +800,10 @@ class Image private constructor(
 
         // Same view-centre derivation as prepareForRender's vx/vy, kept unrounded since this is
         // now just a rect query rather than a single discrete window pick.
-        val cx = -adjustedX * dst.width * mipmap.scale + mipmap.width / 2f
-        val cy = -adjustedY * dst.height * mipmap.scale + mipmap.height / 2f
+        val levelWidth = if (source != null) width * source.scale else mipmap.width.toFloat()
+        val levelHeight = if (source != null) height * source.scale else mipmap.height.toFloat()
+        val cx = -adjustedX * dst.width * mipmap.scale + levelWidth / 2f
+        val cy = -adjustedY * dst.height * mipmap.scale + levelHeight / 2f
         val halfW = dst.width * mipmap.scale / (2f * scale)
         val halfH = dst.height * mipmap.scale / (2f * scale)
 
@@ -802,8 +811,8 @@ class Image private constructor(
         val s = mipmap.scale
         val srcL = src?.let { it.left * s } ?: 0f
         val srcT = src?.let { it.top * s } ?: 0f
-        val srcR = src?.let { it.right * s } ?: mipmap.width.toFloat()
-        val srcB = src?.let { it.bottom * s } ?: mipmap.height.toFloat()
+        val srcR = src?.let { it.right * s } ?: levelWidth
+        val srcB = src?.let { it.bottom * s } ?: levelHeight
 
         val levelScale = scale / mipmap.scale
         // Half a texel left and up: a tile draws the first half texel of the ones after it.
@@ -831,9 +840,9 @@ class Image private constructor(
             // The tile's origin in target pixels: prepareForRender's quad.x/quad.y reconstruction,
             // evaluated at this tile's offset.
             val tileLeft = levelScale * ((0.5f / scale + adjustedX) * mipmap.scale * dst.width +
-                    tile.x - 0.5f * mipmap.width)
+                    tile.x - 0.5f * levelWidth)
             val tileTop = levelScale * ((0.5f / scale + adjustedY) * mipmap.scale * dst.height +
-                    tile.y - 0.5f * mipmap.height)
+                    tile.y - 0.5f * levelHeight)
             TileForDraw(
                 tile.texture,
                 tile.view,

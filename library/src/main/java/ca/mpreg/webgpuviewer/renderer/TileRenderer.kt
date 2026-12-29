@@ -639,22 +639,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private val staged
         get() = imageChain.isActive || tilesFilters.isActive
 
-    /**
-     * Tile pixels per source pixel at [st]'s scale. The source is the image filters' level ([k]
-     * texels per image pixel) where they apply, else the image.
-     */
-    private fun sourceScale(st: PageTiles): Float {
-        val geometry = imageGeometry(st)
-        return if (geometry != null) st.scale / geometry.k else st.scale
-    }
-
-    /** [ImageFilterChain.geometry], null where it cannot run on blocks - [imageLevels] says why. */
-    private fun imageGeometry(st: PageTiles): BlockGeometry? = try {
-        imageChain.geometry()
-    } catch (e: Exception) {
-        null
-    }
-
     private var frame = 0L
     private var workerActive = false
 
@@ -733,8 +717,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     private fun sizeIndex(tileSize: Int) = TILE_SIZES.indexOf(tileSize)
 
-    private fun currentTileCostNs() = tileCostNs.getOrElse(sizeIndex(preferredTileSize)) { 0.0 }
-
     // One block's GPU time per entry of [BLOCK_SIZES], averaged like [tileCostNs]. Apart from tile
     // costs: block size is independent of tile size, so folded in it would shrink tiles for nothing.
     private val blockCostNs = DoubleArray(BLOCK_SIZES.size)
@@ -803,8 +785,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val blockCost = currentBlockCostNs()
         if (step.blocks > 0 && blockCost <= 0.0) return unmeasured
         val blocks = step.blocks * blockCost
-        if (!step.tile) return blocks
-        val tile = currentTileCostNs()
+        if (step.tileSize == 0) return blocks
+        val tile = tileCostNs.getOrElse(sizeIndex(step.tileSize)) { 0.0 }
         return if (tile <= 0.0) unmeasured else tile + tileOverheadNs + blocks
     }
 
@@ -818,6 +800,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         tileCostNs[i] =
             if (tileCostNs[i] <= 0.0) sampleNs else tileCostNs[i] * 0.8 + sampleNs * 0.2
         tileSamples[i]++
+        // [tileSizeFor]'s: preferred goes unmeasured. Not a probe: none run while [staged].
+        if (staged && i in 1 until sizeIndex(preferredTileSize)) {
+            if (tileSamples[i] >= TILE_SIZE_SAMPLES && totalTileCostNs(i) > batchTargetNs) {
+                switchTileSize(i - 1)
+            }
+            return
+        }
         reconsiderTileSize()
     }
 
@@ -975,7 +964,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     /** What [imageLevels] finds for a tile. */
     private sealed class ImageLevels {
-        class Ready(val k: Int, val images: List<FilteredImage>, val missing: Int) : ImageLevels()
+        /** [k]: the page's largest, so tile filters see one resolution. */
+        class Ready(val k: Float, val images: List<FilteredImage>, val missing: Int) : ImageLevels()
 
         /** A level can't be made or held: the tile is left blank, to show it. */
         object Blank : ImageLevels()
@@ -1123,7 +1113,28 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     }
 
     private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
-        PageTiles(pageScale, page, preferredTileSize)
+        PageTiles(pageScale, page, tileSizeFor(page, pageScale))
+
+    /** Smaller than [preferredTileSize] where [imageLevels] couldn't bind all a tile reads. */
+    private fun tileSizeFor(page: ImagePage.ImageSingle, scale: Float): Int {
+        val chain = imageChain
+        var size = preferredTileSize
+        if (size == MIN_TILE_SIZE || !chain.isActive || !chain.runsAt()) return size
+        try {
+            var largest = 0f
+            page.forEachImage { image, _, _ -> largest = max(largest, chain.geometry(image)?.k ?: 1f) }
+            val tiles = tilesFilters
+            val halo = tiles.halo(tiles.stages(scale, sourcePage(page, largest)), scale)
+            page.forEachImage { image, _, imageScale ->
+                val geometry = chain.geometry(image) ?: return@forEachImage
+                val room = chain.levelTile(geometry) - 2 * halo - tiles.reach
+                size = fittingTile(size, MIN_TILE_SIZE, geometry.k / (scale * imageScale), room)
+            }
+        } catch (_: Exception) {
+            // [imageLevels] logs it.
+        }
+        return size
+    }
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its
@@ -1758,7 +1769,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages[page] ?: return null
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         if (st.contentVersion != versionOf(page) || st.scale != a.pageScale ||
-            st.tileSize != preferredTileSize
+            st.tileSize != tileSizeFor(page, a.pageScale)
         ) return emptySet()
         val gp = gridPlacement(
             page, dst.width, dst.height, a.anchorX, a.anchorY, 0f, a.pageScale, st.tileSize
@@ -1796,13 +1807,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages.getOrPut(page) { newGrid(page, a.pageScale) }
 
         val version = versionOf(page)
-        if (st.scale != a.pageScale || st.tileSize != preferredTileSize ||
+        val tileSize = tileSizeFor(page, a.pageScale)
+        if (st.scale != a.pageScale || st.tileSize != tileSize ||
             st.contentVersion != version
         ) {
             releaseTiles(st)
             st.pending.clear()
             st.scale = a.pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = tileSize
             st.contentVersion = version
         }
         st.stable = true
@@ -2038,8 +2050,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         val version = versionOf(page)
+        val tileSize = tileSizeFor(page, pageScale)
         if (st.scale != pageScale || st.centerYOffset != centerYOffset ||
-            st.tileSize != preferredTileSize || st.contentVersion != version
+            st.tileSize != tileSize || st.contentVersion != version
         ) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
@@ -2052,7 +2065,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             st.pending.clear()
             st.scale = pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = tileSize
             st.contentVersion = version
             st.stable = false
             invalidate()
@@ -2363,14 +2376,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         } ?: return null
         var image: Image? = null
         st.page.forEachImage { candidate, _, _ ->
-            if (image == null && candidate.mipmaps.isNotEmpty()) image = candidate
+            if (image == null && candidate.mipmaps.isNotEmpty() &&
+                BLOCK_SIZES.any { imageChain.runsOn(candidate, it) }
+            ) {
+                image = candidate
+            }
         }
         val probed = image ?: return null
 
         while (true) {
             val index = BLOCK_SIZES.indices.firstOrNull {
                 BLOCK_SIZES[it] != imageChain.blockSize && blockSamples[it] < TILE_SIZE_SAMPLES &&
-                        blockProbeAttempts[it] < 2 * TILE_SIZE_SAMPLES
+                        blockProbeAttempts[it] < 2 * TILE_SIZE_SAMPLES &&
+                        imageChain.runsOn(probed, BLOCK_SIZES[it])
             } ?: return null
             val blockSize = BLOCK_SIZES[index]
             blockProbeAttempts[index]++
@@ -2468,7 +2486,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                                 step.job?.let { measurements.add(it) }
                                 // Tiles without blocks only: a no-op would drag the average to
                                 // nothing, and block encoding isn't per tile.
-                                if (step.tile && step.blocks == 0) {
+                                if (step.tileSize > 0 && step.blocks == 0) {
                                     recordTileOverhead((System.nanoTime() - started).toDouble())
                                 }
                                 spentNs += estimatedNs(step)
@@ -2589,10 +2607,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     }
 
     /**
-     * What one worker step submitted: a [tile], or only image filter blocks for one. [job] is its
-     * timing, null without timestamps.
+     * What one worker step submitted: a tile, or, [tileSize] 0, only image filter blocks for one.
+     * [job] is its timing, null without timestamps.
      */
-    private class Generated(val job: Job?, val tile: Boolean, val blocks: Int)
+    private class Generated(val job: Job?, val tileSize: Int, val blocks: Int)
 
     /**
      * Generate [st]'s tile at ([tx], [ty]) right now if it isn't already cached. Null if nothing
@@ -2611,7 +2629,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val cpuStart = System.nanoTime()
         val tiles = tilesFilters
         val ts = st.tileSize
-        val blockSize = imageChain.blockSize
 
         if (st.tiles.containsKey(key(tx, ty))) return null
         // Each image's filtered level, its blocks under the tile made here if missing - see
@@ -2620,29 +2637,40 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (found === ImageLevels.Later) return null
         val blank = found === ImageLevels.Blank
         val levels = found as? ImageLevels.Ready
-        if (levels != null && levels.missing > blockLimit) {
+        val blockSize = levels?.images?.firstOrNull { imageChain.missing(it.image, it.rect) > 0 }
+            ?.let { imageChain.geometry(it.image)?.blockSize } ?: imageChain.blockSize
+        val apart = levels != null && imageChain.needApart(
+            levels.images.filter { imageChain.missing(it.image, it.rect) > 0 }.map { it.image }
+        )
+        // Pace by the size in use. Not when unlimited: that remakes levels, over frames.
+        if (blockLimit != Int.MAX_VALUE && blockSize < imageChain.blockSize &&
+            blockSamples[blockIndex(imageChain.blockSize)] == 0
+        ) {
+            imageChain.blockSize = blockSize
+        }
+        if (levels != null && (levels.missing > blockLimit || apart && blockLimit != Int.MAX_VALUE)) {
             fillBlocks(
                 st,
                 tx,
                 ty,
                 levels,
                 blockLimit,
-                blockSize,
                 measurementScope,
                 true
             )?.let { return it }
+            if (apart) return null
         }
         // Unlimited, all now, but [MAX_BLOCKS_PER_STEP] per command buffer.
         if (levels != null && blockLimit == Int.MAX_VALUE) {
             var missing = levels.missing
-            while (missing > MAX_BLOCKS_PER_STEP) {
+            val most = if (apart) 0 else MAX_BLOCKS_PER_STEP
+            while (missing > most) {
                 fillBlocks(
                     st,
                     tx,
                     ty,
                     levels,
                     MAX_BLOCKS_PER_STEP,
-                    blockSize,
                     measurementScope,
                     false
                 ) ?: break
@@ -2652,7 +2680,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             // Stalled - a filter failed making them. The next frame asks again, after the chain
             // has dropped it.
-            if (missing > MAX_BLOCKS_PER_STEP) return null
+            if (missing > most) return null
         }
         val levelOf = levels?.images?.associate { it.image to it.level } ?: emptyMap()
         // Tile pixels per source pixel.
@@ -2665,12 +2693,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val originX = floor(tx * span)
         val originY = floor(ty * span)
         val inner = tiles.inputSpan(ts, sourceScale)
-        val halo = tiles.halo(st.scale)
+        val stages = tiles.stages(st.scale, sourcePage(st.page, levels?.k ?: 1f))
+        val halo = tiles.halo(stages, st.scale)
         val size = inner + 2 * halo
         val runTiles =
-            !blank && tiles.runsAt(st.scale) && tiles.fits(ts, sourceScale, st.scale)
+            !blank && stages.isNotEmpty() && tiles.fits(stages, ts, sourceScale, st.scale)
         // Null: a filter gave up - fall through rather than lose the tile.
-        val input = if (runTiles) tiles.input(size, atlas.format, st.scale) else null
+        val input = if (runTiles) tiles.input(stages, size, atlas.format, st.scale) else null
         val inputView = tiles.view
         val throughTiles = input != null && inputView != null
 
@@ -2687,7 +2716,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             tileSize = ts,
             scale = st.scale,
             onScreen = onScreen,
-            filters = if (throughTiles) tiles.names(st.scale) else emptyList(),
+            filters = if (throughTiles) stages.map { it.filter.name } else emptyList(),
             inputSize = if (throughTiles) size else 0,
             imageFilters = if (levels != null || blank) imageChain.names() else emptyList(),
             rendered = made,
@@ -2737,7 +2766,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     checkInputs(st, images)
                     tiles.encode(
                         encoder,
-                        st.scale,
+                        stages,
                         filterPlacement(st, sourceScale, originX - halo, originY - halo, images),
                         if (run != null && mode.detailed) timestamps?.querySet else null
                     )
@@ -2756,6 +2785,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     tiles.resolve(
                         pass,
                         atlas.format,
+                        stages,
                         sourceScale,
                         st.scale,
                         tx * span - originX,
@@ -2782,7 +2812,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // A tile not encoded - already cut, or no atlas room - filled none of them.
         commits.forEach { it() }
         val submitted = st.tiles[key(tx, ty)] !== before
-        return if (submitted) Generated(job, true, encoded) else null
+        return if (submitted) Generated(job, ts, encoded) else null
     }
 
     private fun missingBlocks(levels: ImageLevels.Ready) =
@@ -2791,7 +2821,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     /**
      * Makes up to [limit] of the blocks tile ([tx], [ty]) reads, without cutting it, and requeues
      * the tile, so its blocks spread over several steps. Null if none could be made: the tile is
-     * cut as is.
+     * cut as is, unless its images need different builds.
      */
     private fun fillBlocks(
         st: PageTiles,
@@ -2799,10 +2829,15 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         ty: Int,
         levels: ImageLevels.Ready,
         limit: Int,
-        blockSize: Int,
         measurementScope: CoroutineScope,
         requeue: Boolean,
     ): Generated? {
+        val first = levels.images.firstOrNull { imageChain.missing(it.image, it.rect) > 0 } ?: return null
+        if (!imageChain.ready(first.image)) {
+            invalidate()
+            return null
+        }
+        val blockSize = imageChain.geometry(first.image)?.blockSize ?: return null
         val queries = timestampQuerySet
         val timing = if (queries != null) acquireTimestampBuffers() else null
         val encoder = device.createCommandEncoder()
@@ -2863,7 +2898,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         } else {
             null
         }
-        return Generated(job, false, made)
+        return Generated(job, 0, made)
     }
 
     /**
@@ -2884,20 +2919,36 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     private val imageChainErrors = HashSet<String>()
 
+    /** `PAGE` for tile filters: [page] at [k] source pixels per page pixel; a spread's larger. */
+    private fun sourcePage(page: ImagePage.ImageSingle, k: Float): PageSize {
+        var width = 1f
+        var height = 1f
+        page.forEachImage { image, _, imageScale ->
+            width = max(width, round(image.width * imageScale))
+            height = max(height, round(image.height * imageScale))
+        }
+        return PageSize(ceil(width * k).toInt(), ceil(height * k).toInt())
+    }
+
     private fun imageLevelsOrThrow(st: PageTiles, tx: Int, ty: Int): ImageLevels? {
         val chain = imageChain
         if (!chain.isActive) return null
-        val geometry = chain.geometry() ?: return null
-        val k = geometry.k
+        val scales = HashMap<Image, Float>()
+        st.page.forEachImage { image, _, _ -> chain.geometry(image)?.let { scales[image] = it.k } }
+        if (scales.isEmpty()) return null
+        var largest = 0f
+        st.page.forEachImage { image, _, _ -> largest = max(largest, scales[image] ?: 1f) }
         val ts = st.tileSize.toFloat()
-        val tilesHalo = if (tilesFilters.runsAt(st.scale)) tilesFilters.halo(st.scale) else 0
+        val tilesHalo =
+            tilesFilters.halo(tilesFilters.stages(st.scale, sourcePage(st.page, largest)), st.scale)
         val reach = tilesFilters.reach
 
         val images = ArrayList<FilteredImage>()
         var failed = false
         st.page.forEachImage { image, offsetX, imageScale ->
             val base = image.mipmaps.firstOrNull()
-            if (base == null || failed) return@forEachImage
+            val k = scales[image]
+            if (base == null || k == null || failed) return@forEachImage
             // Placed as [renderTileContent] places it: centred on the target.
             val si = st.scale * imageScale
             val targetX = -tx * ts + st.scale * offsetX + si * image.offsetX
@@ -2927,7 +2978,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             images.add(FilteredImage(image, level, rect))
         }
-        if (failed || images.isEmpty()) return null
+        if (failed) return null
         if (!chain.reserve(
                 images.map { ImageFilterChain.Wanted(it.image, it.rect) },
                 frame,
@@ -2938,8 +2989,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         val missing = images.sumOf { chain.missing(it.image, it.rect) }
-        if (missing > 0 && !chain.ready(images[0].level.format)) return null
-        return ImageLevels.Ready(k, images, missing)
+        val first = images.firstOrNull { chain.missing(it.image, it.rect) > 0 }
+        if (first != null && !chain.ready(first.image)) return null
+        return ImageLevels.Ready(largest, images, missing)
     }
 
     /**
@@ -3605,3 +3657,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(apply_lut(texel.rgb / texel.a) * texel.a, texel.a);
 }
 """
+
+/** [perPixel]: texels read per tile pixel, of [room]. */
+internal fun fittingTile(size: Int, least: Int, perPixel: Float, room: Int): Int {
+    var fitting = size
+    while (fitting > least && fitting * perPixel > room) fitting /= 2
+    return fitting
+}

@@ -117,32 +117,30 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
 
     val isActive: Boolean get() = !broken && filters.any { it.supported }
 
-    private fun running(pageScale: Float): List<ImageFilter> =
-        if (broken) emptyList() else filters.filter { it.supported && it.applies(pageScale) }
+    /** [page] in source pixels. */
+    fun stages(pageScale: Float, page: PageSize): List<FilterStage> =
+        if (broken) emptyList()
+        else filterStages(filters.filter { it.supported }, pageScale, page)
 
-    fun runsAt(pageScale: Float) = running(pageScale).isNotEmpty()
-
-    /** See [ImageFilter.inputsKey]; null if no running filter depends on more than its tile. */
+    /**
+     * Null if no filter depends on more than its tile. Not by page: that can differ between its
+     * tiles, re-cutting them forever.
+     */
     fun inputsKey(pageScale: Float, images: List<Image>): Any? =
-        running(pageScale).map { it.inputsKey(images, pageScale) }.takeIf { keys -> keys.any { it != null } }
-
-    fun names(pageScale: Float) = running(pageScale).map { it.name }
-
-    /** Output pixels per input pixel, over all running filters. */
-    private fun scale(pageScale: Float) =
-        running(pageScale).fold(1f) { product, f -> product * f.scale(pageScale) }
+        if (broken) null
+        else filters.filter { it.supported && (it.usesPage || it.applies(pageScale)) }
+            .map { it.inputsKey(images, pageScale) }.takeIf { keys -> keys.any { it != null } }
 
     /**
      * Source pixels the filters need around the tile: from the last back, each one's halo plus the
      * later ones' need, in its own input pixels. The last one's output keeps [reach] texels past
      * the tile for the sampler.
      */
-    fun halo(pageScale: Float): Int {
-        val running = running(pageScale)
-        if (running.isEmpty()) return 0
+    fun halo(stages: List<FilterStage>, pageScale: Float): Int {
+        if (stages.isEmpty()) return 0
         var margin = reach
-        for (f in running.asReversed()) {
-            margin = f.halo(pageScale) + ceil(margin / f.scale(pageScale)).toInt()
+        for (s in stages.asReversed()) {
+            margin = s.filter.halo(pageScale, s.page) + ceil(margin / s.scale).toInt()
         }
         return margin
     }
@@ -154,13 +152,13 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
     fun inputSpan(tileSize: Int, scale: Float): Int = ceil(tileSize / scale).toInt() + 1
 
     /** True when the filters can be built for this tile. [scale] is tile pixels per source pixel. */
-    fun fits(tileSize: Int, scale: Float, pageScale: Float): Boolean {
-        var size = inputSpan(tileSize, scale) + 2 * halo(pageScale)
+    fun fits(stages: List<FilterStage>, tileSize: Int, scale: Float, pageScale: Float): Boolean {
+        var size = inputSpan(tileSize, scale) + 2 * halo(stages, pageScale)
         if (size > WebGpuRenderer.maxTextureDimension2D) return false
         return try {
-            for (f in running(pageScale)) {
-                if (!f.fits(size, pageScale)) return false
-                size = f.outputSize(size, pageScale)
+            for (s in stages) {
+                if (!s.filter.fits(size, pageScale, s.page)) return false
+                size = s.filter.outputSize(size, pageScale, s.page)
             }
             true
         } catch (e: IllegalArgumentException) {
@@ -179,11 +177,14 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
     /** What [resolve] reads, from the last [input]. Filters re-prepare every tile. */
     private var prepared: FilterOutput? = null
 
+    // Each filter's input side over [input]'s; last, the result's. Not their scales: sizes round.
+    private var growths = FloatArray(0)
+
     /**
      * The `size`-square colour target (hence [format]) the tile's source is drawn into, with each filter
      * bound to the previous one's output. Null if a filter can't run: the tile then resolves in one step.
      */
-    fun input(size: Int, format: Int, pageScale: Float): GPUTexture? {
+    fun input(stages: List<FilterStage>, size: Int, format: Int, pageScale: Float): GPUTexture? {
         prepared = null
         return try {
             if (size < 1 || size > WebGpuRenderer.maxTextureDimension2D) return null
@@ -218,10 +219,12 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
             var view = inputView!!
             var side = size
             var out: FilterOutput? = null
-            for (f in running(pageScale)) {
-                out = f.prepare(view, side, pageScale)
+            growths = FloatArray(stages.size + 1) { 1f }
+            for ((i, s) in stages.withIndex()) {
+                out = s.filter.prepare(view, side, pageScale, s.page)
                 view = out.view
-                side = f.outputSize(side, pageScale)
+                side = s.filter.outputSize(side, pageScale, s.page)
+                growths[i + 1] = side.toFloat() / size
             }
             prepared = out
             if (out != null) texture else null
@@ -236,28 +239,26 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
     val view: GPUTextureView? get() = inputView
 
     /**
-     * Encode the running filters over [input]'s current contents, placed at [placement]. With
+     * Encode [stages] over [input]'s current contents, placed at [placement]. With
      * [queries], the first [PROFILED_FILTERS] write the timestamps [filterQueries] gives.
      */
     fun encode(
         encoder: GPUCommandEncoder,
-        pageScale: Float,
+        stages: List<FilterStage>,
         placement: FilterPlacement,
         queries: GPUQuerySet? = null,
     ) {
-        var k = 1f
-        running(pageScale).forEachIndexed { i, f ->
+        stages.forEachIndexed { i, s ->
             val (begin, end) = filterQueries(i)
-            f.encode(
+            s.filter.encode(
                 encoder,
-                placement.scaled(k),
+                placement.scaled(growths[i]),
                 if (queries != null && i < PROFILED_FILTERS) GPUPassTimestampWrites(
                     queries,
                     begin,
                     end
                 ) else null
             )
-            k *= f.scale(pageScale)
         }
     }
 
@@ -271,14 +272,15 @@ internal class TilesFilterChain(private val onChange: () -> Unit) {
     fun resolve(
         pass: GPURenderPassEncoder,
         format: Int,
+        stages: List<FilterStage>,
         scale: Float,
         pageScale: Float,
         fracX: Float,
         fracY: Float,
     ) {
         val out = prepared ?: return
-        val k = this.scale(pageScale)
-        val halo = halo(pageScale)
+        val k = growths.last()
+        val halo = halo(stages, pageScale)
         val ratio = k / scale
         resize.draw(
             pass, format, out.view, k * (halo + fracX), k * (halo + fracY), ratio,
