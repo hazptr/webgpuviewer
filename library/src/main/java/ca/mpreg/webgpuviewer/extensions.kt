@@ -3,15 +3,23 @@ package ca.mpreg.webgpuviewer
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.util.TypedValue
 import android.view.Display
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.platform.LocalContext
 import kotlin.math.abs
@@ -72,6 +80,56 @@ suspend fun AwaitPointerEventScope.waitForDown(timeout: Long) = try {
     }
 } catch (e: PointerEventTimeoutCancellationException) {
     null
+}
+
+/** No finger is down: they lifted, or the system took the touch for itself, which it says once and never again. */
+internal val AwaitPointerEventScope.isTouchOver: Boolean
+    get() = currentEvent.changes.none { it.pressed }
+
+/** [awaitEachGesture], where [block] can give back a touch already down for the next gesture to begin with. */
+internal suspend fun PointerInputScope.awaitEachTouch(
+    block: suspend AwaitPointerEventScope.(firstDown: PointerInputChange) -> PointerInputChange?
+) = awaitEachGesture {
+    var firstDown = awaitFirstDown(pass = PointerEventPass.Initial)
+    while (true) firstDown = block(firstDown) ?: break
+}
+
+/**
+ * Whether this touch makes a double tap of the one that began with [firstDown] and ended at [lift], as Android's
+ * GestureDetector has it: near it ([slop]), and not so soon that it is the same touch bouncing.
+ */
+internal fun PointerInputChange.isSecondTap(
+    firstDown: PointerInputChange, lift: PointerEvent, slop: Float, minTime: Long
+): Boolean = uptimeMillis - lift.changes[0].uptimeMillis >= minTime &&
+        (position - firstDown.position).getDistance() < slop
+
+/**
+ * How much the fingers scale by. Nearer than [nearSpan], two contacts can be one thumb laid flat, and the little they
+ * shift is a lot beside how near they are: they scale once their distance has changed by [slop].
+ */
+internal class PinchZoom(private val slop: Float, private val nearSpan: Float) {
+    /** As Android's ScaleGestureDetector, but for scaling at once from its least span on, not only from there. */
+    constructor(context: Context, touchSlop: Float) : this(
+        slop = touchSlop * 2,
+        // config_minScalingSpan, which can be asked for from API 29 on
+        nearSpan = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_MM, 27f, context.resources.displayMetrics),
+    )
+
+    private var startSpan = 0f
+    private var scaling = false
+
+    /** To call with every event of a gesture. */
+    fun of(event: PointerEvent): Float {
+        val span = event.calculateCentroidSize() * 2
+        if (span == 0f) {
+            startSpan = 0f
+            scaling = false
+            return 1f
+        }
+        if (startSpan == 0f) startSpan = event.calculateCentroidSize(useCurrent = false) * 2
+        if (!scaling) scaling = span >= nearSpan || abs(span - startSpan) > slop
+        return if (scaling) event.calculateZoom() else 1f
+    }
 }
 
 fun Float.orZero(): Float = if (this.isNaN()) 0f else this

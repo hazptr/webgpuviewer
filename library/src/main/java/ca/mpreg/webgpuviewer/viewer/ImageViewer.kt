@@ -6,11 +6,8 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -38,8 +35,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
+import ca.mpreg.webgpuviewer.PinchZoom
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
+import ca.mpreg.webgpuviewer.awaitEachTouch
 import ca.mpreg.webgpuviewer.findActivity
+import ca.mpreg.webgpuviewer.isSecondTap
+import ca.mpreg.webgpuviewer.isTouchOver
 import ca.mpreg.webgpuviewer.maxRefreshRate
 import ca.mpreg.webgpuviewer.orZero
 import ca.mpreg.webgpuviewer.renderer.Hdr
@@ -106,12 +107,12 @@ fun ImageViewer(
         .pointerInput(Unit) {
             val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
             val touchSlop = viewConfiguration.touchSlop
+            val doubleTapSlop = android.view.ViewConfiguration.get(view.context).scaledDoubleTapSlop.toFloat()
 
-            awaitEachGesture {
-                val firstDown = awaitFirstDown(pass = PointerEventPass.Initial)
+            awaitEachTouch { firstDown ->
                 val wasScrolling = state.pageOffset != 0f
                 val pageTurnJob = state.animationJob
-                val page = state.getPage(0) ?: return@awaitEachGesture
+                val page = state.getPage(0) ?: return@awaitEachTouch null
                 // A tap resumes it, so a navigation pan steps on from where the last one was heading.
                 val moving = page.animationJob?.isActive == true
                 val interruptedX = page.animationTargetX.takeIf { moving }
@@ -148,7 +149,8 @@ fun ImageViewer(
                     }
                 } else null
 
-                if (waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop) != null) {
+                val lift = waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                if (lift != null) {
                     longPressJob?.cancel()
                     // A stop settles below and fires no tap, but still waits out the double
                     // tap window: it can be the first of a pair.
@@ -182,11 +184,15 @@ fun ImageViewer(
                                 )
                             )
                         }
-                        return@awaitEachGesture
+                        return@awaitEachTouch null
+                    }
+
+                    if (!secondDown.isSecondTap(firstDown, lift, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis)) {
+                        return@awaitEachTouch secondDown
                     }
 
                     if (waitForCleanUp(secondDown.id, doubleTapTimeout, touchSlop) != null) {
-                        if (!state.doubleTapZoomEnabled) return@awaitEachGesture
+                        if (!state.doubleTapZoomEnabled) return@awaitEachTouch null
                         // double tap — let any in-progress page turn finish committing first
                         val tapX = secondDown.position.x / state.width
                         val tapY = secondDown.position.y / state.height
@@ -203,7 +209,7 @@ fun ImageViewer(
                                 )
                             }
                         }
-                    } else {
+                    } else if (!isTouchOver) {
                         // double tap drag
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPointerInputChange(secondDown)
@@ -315,6 +321,9 @@ fun ImageViewer(
                             )
                         }
                     }
+                } else if (isTouchOver) {
+                    longPressJob?.cancel()
+                    page.animateTo(Offset(0.5f, 0.5f))
                 } else {
                     if (!wasScrolling) page.animateTo(Offset(0.5f, 0.5f))
                     pageTurnJob?.cancel()
@@ -325,6 +334,7 @@ fun ImageViewer(
 
                     var scaleOrigin = Offset(0.5f, 0.5f)
 
+                    val pinch = PinchZoom(view.context, touchSlop)
                     var single = true
                     var trackingMidpoint = false
                     var pageTurning = wasScrolling
@@ -422,7 +432,7 @@ fun ImageViewer(
                                 } else {
                                     // Off leaves two fingers panning without scaling.
                                     val zoom =
-                                        if (state.pinchZoomEnabled) event.calculateZoom() else 1f
+                                        if (state.pinchZoomEnabled) pinch.of(event) else 1f
 
                                     if (zoom != 1f || pan != Offset.Zero) {
                                         val newScale = page.scale * zoom
@@ -477,12 +487,12 @@ fun ImageViewer(
                     }
 
                     longPressJob?.cancel()
-                    if (longPressed || canceled) return@awaitEachGesture
+                    if (longPressed) return@awaitEachTouch null
 
                     if (pageTurning) {
                         // Without the lift's sample, a finger held still would keep the speed it had moving:
                         // like Android's tracker, only moves within 100 ms of the lift count
-                        val velocity = if (lastEventTime - lastMoveTime > 100) {
+                        val velocity = if (canceled || lastEventTime - lastMoveTime > 100) {
                             Velocity.Zero
                         } else {
                             velocityTracker.calculateVelocity()
@@ -496,7 +506,7 @@ fun ImageViewer(
                             (state.pageOffset > 0f && initialVelocity < -0.5f) || (state.pageOffset < 0f && initialVelocity > 0.5f)
 
                         val target = when {
-                            flickingOpposite -> 0f
+                            canceled || flickingOpposite -> 0f
                             initialVelocity > 1f && state.haveNext -> 1f
                             initialVelocity < -1f && state.havePrev -> -1f
                             state.pageOffset > 0.5f && state.haveNext -> 1f
@@ -530,7 +540,7 @@ fun ImageViewer(
                         // into (see animateTo): a pinch past either springs back, so there is
                         // no fling to start - but zoomed out below homeScale is a resting
                         // place like any other, and pans there like any other.
-                        if ((page.scale >= page.minScale) && (page.scale <= page.maxScale) && (lastEventTime - lastMoveTime) < 100 && (abs(
+                        if (!canceled && (page.scale >= page.minScale) && (page.scale <= page.maxScale) && (lastEventTime - lastMoveTime) < 100 && (abs(
                                 velocity.x
                             ) > minFlingVelocity || abs(velocity.y) > minFlingVelocity) && (page.x.fastCoerceIn(
                                 minX, maxX
@@ -577,6 +587,7 @@ fun ImageViewer(
                         }
                     }
                 }
+                null
             }
         }
 

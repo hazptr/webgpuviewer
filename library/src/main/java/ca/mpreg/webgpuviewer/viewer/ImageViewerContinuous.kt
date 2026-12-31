@@ -9,11 +9,8 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.splineBasedDecay
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -33,7 +30,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.util.fastCoerceIn
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
+import ca.mpreg.webgpuviewer.PinchZoom
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
+import ca.mpreg.webgpuviewer.awaitEachTouch
+import ca.mpreg.webgpuviewer.isSecondTap
+import ca.mpreg.webgpuviewer.isTouchOver
 import ca.mpreg.webgpuviewer.maxRefreshRate
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.waitForCleanUp
@@ -76,6 +77,7 @@ fun ImageViewerContinuous(
         .pointerInput(Unit) {
             val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
             val touchSlop = viewConfiguration.touchSlop
+            val doubleTapSlop = android.view.ViewConfiguration.get(view.context).scaledDoubleTapSlop.toFloat()
 
             /**
              * Walk a scale that overshot back into bounds about [originX]/[originY] - the
@@ -144,8 +146,7 @@ fun ImageViewerContinuous(
                 }
             }
 
-            awaitEachGesture {
-                val firstDown = awaitFirstDown(pass = PointerEventPass.Initial)
+            awaitEachTouch { firstDown ->
                 state.animationJob?.cancel()
                 view.parent?.requestDisallowInterceptTouchEvent(true)
 
@@ -169,7 +170,8 @@ fun ImageViewerContinuous(
                     )
                 }
 
-                if (waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop) != null) {
+                val lift = waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                if (lift != null) {
                     longPressJob?.cancel()
                     // A touch that only stopped motion can still be the first of a pair.
                     val secondDown =
@@ -183,11 +185,15 @@ fun ImageViewerContinuous(
                                 )
                             )
                         }
-                        return@awaitEachGesture
+                        return@awaitEachTouch null
+                    }
+
+                    if (!secondDown.isSecondTap(firstDown, lift, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis)) {
+                        return@awaitEachTouch secondDown
                     }
 
                     if (waitForCleanUp(secondDown.id, doubleTapTimeout, touchSlop) != null) {
-                        if (!state.doubleTapZoomEnabled) return@awaitEachGesture
+                        if (!state.doubleTapZoomEnabled) return@awaitEachTouch null
                         if (!state.atHomeScale) {
                             val py = secondDown.position.y / state.height
                             state.animationJob = scope.launch {
@@ -251,7 +257,7 @@ fun ImageViewerContinuous(
                                 }
                             }
                         }
-                    } else {
+                    } else if (!isTouchOver) {
                         // Double tap drag: zoom by dragging
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPointerInputChange(secondDown)
@@ -345,10 +351,13 @@ fun ImageViewerContinuous(
                             snapOffsetXIntoBounds()
                         }
                     }
+                } else if (isTouchOver) {
+                    longPressJob?.cancel()
                 } else {
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPointerInputChange(firstDown)
 
+                    val pinch = PinchZoom(view.context, touchSlop)
                     var single = true
                     var trackingMidpoint = false
                     var zoomOriginX = 0f
@@ -391,7 +400,7 @@ fun ImageViewerContinuous(
 
                                 val pan = event.calculatePan()
                                 // Off leaves two fingers panning without scaling.
-                                val zoom = if (state.pinchZoomEnabled) event.calculateZoom() else 1f
+                                val zoom = if (state.pinchZoomEnabled) pinch.of(event) else 1f
                                 // Any two fingers down: a quiet moment mid-pinch is still
                                 // a pinch, so generation stays held off.
                                 state.isScaleAnimating =
@@ -442,12 +451,12 @@ fun ImageViewerContinuous(
                     }
 
                     longPressJob?.cancel()
-                    if (longPressed || canceled) return@awaitEachGesture
+                    if (longPressed) return@awaitEachTouch null
 
                     if (!snapScaleIntoBounds(zoomOriginX, zoomOriginY)) {
                         val velocity = velocityTracker.calculateVelocity()
                         // Held still before lifting: no fling, however fast it got there.
-                        if ((lastEventTime - lastMoveTime) < 100 &&
+                        if (!canceled && (lastEventTime - lastMoveTime) < 100 &&
                             (abs(velocity.y) > minFlingVelocity || abs(velocity.x) > minFlingVelocity)
                         ) {
                             // Timed from the lift, as RecyclerView's is: a decay timed from its own
@@ -497,6 +506,7 @@ fun ImageViewerContinuous(
                         }
                     }
                 }
+                null
             }
         }
 
