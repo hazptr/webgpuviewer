@@ -34,12 +34,14 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
+import ca.mpreg.webgpuviewer.FirstTouch
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
 import ca.mpreg.webgpuviewer.PinchZoom
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
+import ca.mpreg.webgpuviewer.SecondTouch
 import ca.mpreg.webgpuviewer.awaitEachTouch
+import ca.mpreg.webgpuviewer.awaitSecondTouch
 import ca.mpreg.webgpuviewer.findActivity
-import ca.mpreg.webgpuviewer.isSecondTap
 import ca.mpreg.webgpuviewer.isTouchOver
 import ca.mpreg.webgpuviewer.maxRefreshRate
 import ca.mpreg.webgpuviewer.orZero
@@ -48,6 +50,7 @@ import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.waitForCleanUp
 import ca.mpreg.webgpuviewer.waitForDown
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -109,9 +112,14 @@ fun ImageViewer(
             val touchSlop = viewConfiguration.touchSlop
             val doubleTapSlop = android.view.ViewConfiguration.get(view.context).scaledDoubleTapSlop.toFloat()
 
-            awaitEachTouch { firstDown ->
+            // The page turn a swipe left going, and where to
+            var turnJob: Job? = null
+            var turnTarget = 0f
+
+            awaitEachTouch { firstDown, isDrag ->
                 val wasScrolling = state.pageOffset != 0f
                 val pageTurnJob = state.animationJob
+                val stoppedTurn = if (pageTurnJob === turnJob) turnTarget else 0f
                 val page = state.getPage(0) ?: return@awaitEachTouch null
                 // A tap resumes it, so a navigation pan steps on from where the last one was heading.
                 val moving = page.animationJob?.isActive == true
@@ -149,7 +157,7 @@ fun ImageViewer(
                     }
                 } else null
 
-                val lift = waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
                 if (lift != null) {
                     longPressJob?.cancel()
                     // A stop settles below and fires no tap, but still waits out the double
@@ -187,12 +195,17 @@ fun ImageViewer(
                         return@awaitEachTouch null
                     }
 
-                    if (!secondDown.isSecondTap(firstDown, lift, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis)) {
-                        return@awaitEachTouch secondDown
+                    val second = awaitSecondTouch(
+                        firstDown, lift, secondDown, stoppedMotion || wasScrolling,
+                        doubleTapTimeout, touchSlop, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis,
+                    )
+                    if (second == SecondTouch.Unrelated || second == SecondTouch.Drag) {
+                        return@awaitEachTouch FirstTouch(secondDown, isDrag = second == SecondTouch.Drag)
                     }
 
-                    if (waitForCleanUp(secondDown.id, doubleTapTimeout, touchSlop) != null) {
-                        if (!state.doubleTapZoomEnabled) return@awaitEachTouch null
+                    if (second == SecondTouch.Taken || second == SecondTouch.DoubleTap && !state.doubleTapZoomEnabled) {
+                        page.animateTo(Offset(0.5f, 0.5f))
+                    } else if (second == SecondTouch.DoubleTap) {
                         // double tap — let any in-progress page turn finish committing first
                         val tapX = secondDown.position.x / state.width
                         val tapY = secondDown.position.y / state.height
@@ -209,7 +222,7 @@ fun ImageViewer(
                                 )
                             }
                         }
-                    } else if (!isTouchOver) {
+                    } else {
                         // double tap drag
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPointerInputChange(secondDown)
@@ -225,13 +238,15 @@ fun ImageViewer(
 
                         page.isScaleAnimating = true
                         var willFlingZoom = false
+                        var isTaken = false
                         try {
                             while (true) {
                                 val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                                 val change =
                                     event.changes.firstOrNull { it.id == dragPointerId }
 
-                                if (change == null || change.changedToUp() || change.isConsumed) {
+                                isTaken = change?.isConsumed == true
+                                if (change == null || change.changedToUp() || isTaken) {
                                     break
                                 }
 
@@ -263,7 +278,7 @@ fun ImageViewer(
                             val dragVelocity = velocityTracker.calculateVelocity()
                             // Decided before the finally below, so isScaleAnimating has no gap
                             // between this drag ending and its fling starting.
-                            willFlingZoom =
+                            willFlingZoom = !isTaken &&
                                 abs(dragVelocity.y) > 200 && page.scale > page.homeScale && page.scale < page.maxScale
                         } finally {
                             if (!willFlingZoom) {
@@ -317,7 +332,8 @@ fun ImageViewer(
                                 Offset(
                                     secondDown.position.x / state.width,
                                     secondDown.position.y / state.height
-                                )
+                                ),
+                                targetScale = if (isTaken) originalScale else page.scale,
                             )
                         }
                     }
@@ -487,7 +503,10 @@ fun ImageViewer(
                     }
 
                     longPressJob?.cancel()
-                    if (longPressed) return@awaitEachTouch null
+                    if (longPressed) {
+                        page.animateTo(Offset(0.5f, 0.5f))
+                        return@awaitEachTouch null
+                    }
 
                     if (pageTurning) {
                         // Without the lift's sample, a finger held still would keep the speed it had moving:
@@ -506,6 +525,8 @@ fun ImageViewer(
                             (state.pageOffset > 0f && initialVelocity < -0.5f) || (state.pageOffset < 0f && initialVelocity > 0.5f)
 
                         val target = when {
+                            // A turn it caught goes on, unless that is done or was dragged back
+                            canceled && state.pageOffset * stoppedTurn > 0f && state.getPage(0) === page -> stoppedTurn
                             canceled || flickingOpposite -> 0f
                             initialVelocity > 1f && state.haveNext -> 1f
                             initialVelocity < -1f && state.havePrev -> -1f
@@ -514,7 +535,8 @@ fun ImageViewer(
                             else -> 0f
                         }
 
-                        state.animationJob = scope.launch {
+                        turnTarget = target
+                        turnJob = scope.launch {
                             val anim = Animatable(state.pageOffset)
                             anim.updateBounds(lowerBound = -1f, upperBound = 1f)
                             anim.animateTo(
@@ -529,6 +551,7 @@ fun ImageViewer(
                                 state.invalidate()
                             }
                         }
+                        state.animationJob = turnJob
                     } else {
                         val minX = page.minX(page.scale)
                         val maxX = page.maxX(page.scale)

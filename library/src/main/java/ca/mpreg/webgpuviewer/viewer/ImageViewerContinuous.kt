@@ -29,11 +29,13 @@ import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.util.fastCoerceIn
+import ca.mpreg.webgpuviewer.FirstTouch
 import ca.mpreg.webgpuviewer.NormalMotionDurationScale
 import ca.mpreg.webgpuviewer.PinchZoom
 import ca.mpreg.webgpuviewer.RequestMaxRefreshRate
+import ca.mpreg.webgpuviewer.SecondTouch
 import ca.mpreg.webgpuviewer.awaitEachTouch
-import ca.mpreg.webgpuviewer.isSecondTap
+import ca.mpreg.webgpuviewer.awaitSecondTouch
 import ca.mpreg.webgpuviewer.isTouchOver
 import ca.mpreg.webgpuviewer.maxRefreshRate
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
@@ -80,15 +82,15 @@ fun ImageViewerContinuous(
             val doubleTapSlop = android.view.ViewConfiguration.get(view.context).scaledDoubleTapSlop.toFloat()
 
             /**
-             * Walk a scale that overshot back into bounds about [originX]/[originY] - the
+             * Walk to [scale], or from one that overshot back into bounds, about [originX]/[originY] - the
              * zoom's anchor, as fractions of the viewport: [originX] from its centre, since the
              * horizontal offset is centred, [originY] from its top, since the camera is. False
              * if the scale was already fine. Position interpolates on 1/scale so the anchor
              * holds.
              */
-            fun snapScaleIntoBounds(originX: Float, originY: Float): Boolean {
+            fun snapScaleIntoBounds(originX: Float, originY: Float, scale: Float = state.scale): Boolean {
                 val startScale = state.scale
-                val targetScale = startScale.fastCoerceIn(state.minScale, state.maxScale)
+                val targetScale = scale.fastCoerceIn(state.minScale, state.maxScale)
                 if (targetScale == startScale) return false
 
                 val diffEnd = 1f / targetScale - 1f / startScale
@@ -146,7 +148,12 @@ fun ImageViewerContinuous(
                 }
             }
 
-            awaitEachTouch { firstDown ->
+            /** After a touch that moves nothing: what it stopped on the way back into bounds still gets there. */
+            fun settle() {
+                if (!snapScaleIntoBounds(0f, 0.5f)) snapOffsetXIntoBounds()
+            }
+
+            awaitEachTouch { firstDown, isDrag ->
                 state.animationJob?.cancel()
                 view.parent?.requestDisallowInterceptTouchEvent(true)
 
@@ -170,13 +177,14 @@ fun ImageViewerContinuous(
                     )
                 }
 
-                val lift = waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
                 if (lift != null) {
                     longPressJob?.cancel()
                     // A touch that only stopped motion can still be the first of a pair.
                     val secondDown =
                         if (state.doubleTapGesturesEnabled) waitForDown(doubleTapTimeout) else null
                     if (secondDown == null) {
+                        settle()
                         if (!stoppedMotion && !state.contentClaimedTouch) {
                             state.onTap?.invoke(
                                 Offset(
@@ -188,12 +196,17 @@ fun ImageViewerContinuous(
                         return@awaitEachTouch null
                     }
 
-                    if (!secondDown.isSecondTap(firstDown, lift, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis)) {
-                        return@awaitEachTouch secondDown
+                    val second = awaitSecondTouch(
+                        firstDown, lift, secondDown, stoppedMotion,
+                        doubleTapTimeout, touchSlop, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis,
+                    )
+                    if (second == SecondTouch.Unrelated || second == SecondTouch.Drag) {
+                        return@awaitEachTouch FirstTouch(secondDown, isDrag = second == SecondTouch.Drag)
                     }
 
-                    if (waitForCleanUp(secondDown.id, doubleTapTimeout, touchSlop) != null) {
-                        if (!state.doubleTapZoomEnabled) return@awaitEachTouch null
+                    if (second == SecondTouch.Taken || second == SecondTouch.DoubleTap && !state.doubleTapZoomEnabled) {
+                        settle()
+                    } else if (second == SecondTouch.DoubleTap) {
                         if (!state.atHomeScale) {
                             val py = secondDown.position.y / state.height
                             state.animationJob = scope.launch {
@@ -257,7 +270,7 @@ fun ImageViewerContinuous(
                                 }
                             }
                         }
-                    } else if (!isTouchOver) {
+                    } else {
                         // Double tap drag: zoom by dragging
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPointerInputChange(secondDown)
@@ -278,12 +291,14 @@ fun ImageViewerContinuous(
 
                         state.isScaleAnimating = true
                         var willFlingZoom = false
+                        var isTaken = false
                         try {
                             while (true) {
                                 val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                                 val change =
                                     event.changes.firstOrNull { it.id == dragPointerId }
-                                if (change == null || change.changedToUp() || change.isConsumed) break
+                                isTaken = change?.isConsumed == true
+                                if (change == null || change.changedToUp() || isTaken) break
 
                                 velocityTracker.addPointerInputChange(change)
 
@@ -306,7 +321,7 @@ fun ImageViewerContinuous(
                             val dragVelocity = velocityTracker.calculateVelocity()
                             // Before the finally below, so isScaleAnimating has no gap
                             // between this drag ending and its fling starting.
-                            willFlingZoom =
+                            willFlingZoom = !isTaken &&
                                 abs(dragVelocity.y) > 200 && state.scale > state.minScale && state.scale < state.maxScale
                         } finally {
                             if (!willFlingZoom) {
@@ -346,13 +361,14 @@ fun ImageViewerContinuous(
                                     state.invalidate()
                                 }
                             }
-                        } else if (!snapScaleIntoBounds(px, py)) {
+                        } else if (!snapScaleIntoBounds(px, py, if (isTaken) originalScale else state.scale)) {
                             // Only the pan overshot.
                             snapOffsetXIntoBounds()
                         }
                     }
                 } else if (isTouchOver) {
                     longPressJob?.cancel()
+                    settle()
                 } else {
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPointerInputChange(firstDown)
@@ -451,7 +467,10 @@ fun ImageViewerContinuous(
                     }
 
                     longPressJob?.cancel()
-                    if (longPressed) return@awaitEachTouch null
+                    if (longPressed) {
+                        settle()
+                        return@awaitEachTouch null
+                    }
 
                     if (!snapScaleIntoBounds(zoomOriginX, zoomOriginY)) {
                         val velocity = velocityTracker.calculateVelocity()

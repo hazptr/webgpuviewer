@@ -45,12 +45,13 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
         held = if (pressed) at else emptyList()
     }
 
-    /** What the viewers make of it all. */
-    fun read(): List<String> {
+    /** What the viewers make of it all, the first touch stopping what moved if [isMoving]. */
+    fun read(isMoving: Boolean = false): List<String> {
+        var stoppedMotion = isMoving
         val read = mutableListOf<String>()
         val reading: suspend PointerInputScope.() -> Unit = {
-            awaitEachTouch { firstDown ->
-                val lift = waitForCleanUp(firstDown.id, 300, SLOP)
+            awaitEachTouch { firstDown, isDrag ->
+                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, 300, SLOP)
                 if (lift == null) {
                     read += if (isTouchOver) "nothing" else "drag"
                     return@awaitEachTouch null
@@ -60,9 +61,15 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
                     read += "tap"
                     return@awaitEachTouch null
                 }
-                if (!second.isSecondTap(firstDown, lift, 100f, 40)) return@awaitEachTouch second
-                val isLifted = waitForCleanUp(second.id, 300, SLOP) != null
-                read += if (isLifted) "double tap" else if (isTouchOver) "nothing" else "double tap and drag"
+                val kind = awaitSecondTouch(firstDown, lift, second, stoppedMotion, 300, SLOP, 100f, 40)
+                stoppedMotion = false
+                read += when (kind) {
+                    SecondTouch.Unrelated, SecondTouch.Drag ->
+                        return@awaitEachTouch FirstTouch(second, isDrag = kind == SecondTouch.Drag)
+                    SecondTouch.DoubleTap -> "double tap"
+                    SecondTouch.DoubleTapDrag -> "double tap and drag"
+                    SecondTouch.Taken -> "nothing"
+                }
                 null
             }
         }
@@ -136,6 +143,26 @@ class TouchTest {
             up()
         }
         assertEquals(listOf("drag"), fingers.read())
+    }
+
+    @Test
+    fun `a swipe after a touch that stopped the strip scrolls on, and two taps still zoom`() {
+        val swipe = fingers {
+            down(200 to 700)
+            up()
+            down(200 to 700)
+            move(200 to 600)
+            up()
+        }
+        assertEquals(listOf("drag"), swipe.read(isMoving = true))
+        val twice = fingers {
+            down(200 to 700)
+            up()
+            down(200 to 700)
+            up()
+            pause()
+        }
+        assertEquals(listOf("double tap"), twice.read(isMoving = true))
     }
 
     @Test
