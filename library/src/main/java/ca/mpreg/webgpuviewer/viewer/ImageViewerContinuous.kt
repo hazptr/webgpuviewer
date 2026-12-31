@@ -86,9 +86,11 @@ fun ImageViewerContinuous(
              * zoom's anchor, as fractions of the viewport: [originX] from its centre, since the
              * horizontal offset is centred, [originY] from its top, since the camera is. False
              * if the scale was already fine. Position interpolates on 1/scale so the anchor
-             * holds.
+             * holds, and makes up for [lostScroll], which the strip's top or end kept back.
              */
-            fun snapScaleIntoBounds(originX: Float, originY: Float, scale: Float = state.scale): Boolean {
+            fun snapScaleIntoBounds(
+                originX: Float, originY: Float, scale: Float = state.scale, lostScroll: Float = 0f
+            ): Boolean {
                 val startScale = state.scale
                 val targetScale = scale.fastCoerceIn(state.minScale, state.maxScale)
                 if (targetScale == startScale) return false
@@ -98,7 +100,7 @@ fun ImageViewerContinuous(
                 val maxOffsetX = max(0f, (targetScale - 1f) / (2f * targetScale))
                 val endOffsetX =
                     (startOffsetX + originX * diffEnd).fastCoerceIn(-maxOffsetX, maxOffsetX)
-                val endScroll = -originY * diffEnd * state.height
+                val endScroll = -originY * diffEnd * state.height + lostScroll
 
                 state.animationJob = scope.launch {
                     state.isScaleAnimating = true
@@ -153,7 +155,8 @@ fun ImageViewerContinuous(
                 if (!snapScaleIntoBounds(0f, 0.5f)) snapOffsetXIntoBounds()
             }
 
-            awaitEachTouch { firstDown, isDrag ->
+            awaitEachTouch { first ->
+                val firstDown = first.down
                 state.animationJob?.cancel()
                 view.parent?.requestDisallowInterceptTouchEvent(true)
 
@@ -177,7 +180,7 @@ fun ImageViewerContinuous(
                     )
                 }
 
-                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                val lift = if (first.isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
                 if (lift != null) {
                     longPressJob?.cancel()
                     // A touch that only stopped motion can still be the first of a pair.
@@ -196,12 +199,16 @@ fun ImageViewerContinuous(
                         return@awaitEachTouch null
                     }
 
+                    val afterStop = first.stoppedMotion || stoppedMotion
                     val second = awaitSecondTouch(
-                        firstDown, lift, secondDown, stoppedMotion,
+                        firstDown, lift, secondDown, afterStop,
                         doubleTapTimeout, touchSlop, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis,
                     )
-                    if (second == SecondTouch.Unrelated || second == SecondTouch.Drag) {
-                        return@awaitEachTouch FirstTouch(secondDown, isDrag = second == SecondTouch.Drag)
+                    when (second) {
+                        SecondTouch.Unrelated -> return@awaitEachTouch FirstTouch(secondDown)
+                        SecondTouch.Bounce -> return@awaitEachTouch FirstTouch(secondDown, stoppedMotion = afterStop)
+                        SecondTouch.Drag -> return@awaitEachTouch FirstTouch(secondDown, isDrag = true)
+                        else -> {}
                     }
 
                     if (second == SecondTouch.Taken || second == SecondTouch.DoubleTap && !state.doubleTapZoomEnabled) {
@@ -277,6 +284,7 @@ fun ImageViewerContinuous(
                         val dragPointerId = secondDown.id
                         val originalScale = state.scale
                         val originalOffsetX = state.offsetX
+                        val originalDocY = state.documentYDouble
                         // The anchoring scroll follows the total scale change, but must go
                         // through scrollBy as a step: only scrollBy crosses pages and clamps.
                         var anchorApplied = 0f
@@ -361,9 +369,15 @@ fun ImageViewerContinuous(
                                     state.invalidate()
                                 }
                             }
-                        } else if (!snapScaleIntoBounds(px, py, if (isTaken) originalScale else state.scale)) {
+                        } else {
+                            val isSnapping = if (isTaken) {
+                                val lostScroll = originalDocY + anchorApplied - state.documentYDouble
+                                snapScaleIntoBounds(px, py, originalScale, lostScroll.toFloat())
+                            } else {
+                                snapScaleIntoBounds(px, py)
+                            }
                             // Only the pan overshot.
-                            snapOffsetXIntoBounds()
+                            if (!isSnapping) snapOffsetXIntoBounds()
                         }
                     }
                 } else if (isTouchOver) {

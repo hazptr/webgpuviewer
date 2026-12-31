@@ -116,7 +116,8 @@ fun ImageViewer(
             var turnJob: Job? = null
             var turnTarget = 0f
 
-            awaitEachTouch { firstDown, isDrag ->
+            awaitEachTouch { first ->
+                val firstDown = first.down
                 val wasScrolling = state.pageOffset != 0f
                 val pageTurnJob = state.animationJob
                 val stoppedTurn = if (pageTurnJob === turnJob) turnTarget else 0f
@@ -157,7 +158,7 @@ fun ImageViewer(
                     }
                 } else null
 
-                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
+                val lift = if (first.isDrag) null else waitForCleanUp(firstDown.id, doubleTapTimeout, touchSlop)
                 if (lift != null) {
                     longPressJob?.cancel()
                     // A stop settles below and fires no tap, but still waits out the double
@@ -195,12 +196,16 @@ fun ImageViewer(
                         return@awaitEachTouch null
                     }
 
+                    val afterStop = first.stoppedMotion || stoppedMotion || wasScrolling
                     val second = awaitSecondTouch(
-                        firstDown, lift, secondDown, stoppedMotion || wasScrolling,
+                        firstDown, lift, secondDown, afterStop,
                         doubleTapTimeout, touchSlop, doubleTapSlop, viewConfiguration.doubleTapMinTimeMillis,
                     )
-                    if (second == SecondTouch.Unrelated || second == SecondTouch.Drag) {
-                        return@awaitEachTouch FirstTouch(secondDown, isDrag = second == SecondTouch.Drag)
+                    when (second) {
+                        SecondTouch.Unrelated -> return@awaitEachTouch FirstTouch(secondDown)
+                        SecondTouch.Bounce -> return@awaitEachTouch FirstTouch(secondDown, stoppedMotion = afterStop)
+                        SecondTouch.Drag -> return@awaitEachTouch FirstTouch(secondDown, isDrag = true)
+                        else -> {}
                     }
 
                     if (second == SecondTouch.Taken || second == SecondTouch.DoubleTap && !state.doubleTapZoomEnabled) {
@@ -505,7 +510,8 @@ fun ImageViewer(
                     longPressJob?.cancel()
                     if (longPressed) {
                         page.animateTo(Offset(0.5f, 0.5f))
-                        return@awaitEachTouch null
+                        if (!pageTurning) return@awaitEachTouch null
+                        canceled = true
                     }
 
                     if (pageTurning) {

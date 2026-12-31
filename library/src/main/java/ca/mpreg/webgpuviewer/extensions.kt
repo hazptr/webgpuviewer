@@ -86,43 +86,38 @@ suspend fun AwaitPointerEventScope.waitForDown(timeout: Long) = try {
 internal val AwaitPointerEventScope.isTouchOver: Boolean
     get() = currentEvent.changes.none { it.pressed }
 
-/** A touch a gesture begins with, already past the slop if it [isDrag]. */
-internal class FirstTouch(val down: PointerInputChange, val isDrag: Boolean = false)
+/** A touch a gesture begins with: already past the slop if it [isDrag], or the bounce of one that [stoppedMotion]. */
+internal class FirstTouch(
+    val down: PointerInputChange, val isDrag: Boolean = false, val stoppedMotion: Boolean = false
+)
 
 /** [awaitEachGesture], where [block] can give back a touch already down for the next gesture to begin with. */
 internal suspend fun PointerInputScope.awaitEachTouch(
-    block: suspend AwaitPointerEventScope.(firstDown: PointerInputChange, isDrag: Boolean) -> FirstTouch?
+    block: suspend AwaitPointerEventScope.(first: FirstTouch) -> FirstTouch?
 ) = awaitEachGesture {
     var first = FirstTouch(awaitFirstDown(pass = PointerEventPass.Initial))
-    while (true) first = block(first.down, first.isDrag) ?: break
+    while (true) first = block(first) ?: break
 }
 
-/** What a touch soon after another one is. */
-internal enum class SecondTouch { DoubleTap, DoubleTapDrag, Drag, Unrelated, Taken }
+/** What a touch soon after another one is, a [Bounce] being so soon that it is still the same touch. */
+internal enum class SecondTouch { DoubleTap, DoubleTapDrag, Drag, Bounce, Unrelated, Taken }
 
 /**
- * Tells what [secondDown] becomes, after the touch that began with [firstDown] and ended at [lift]. If that one
- * [stoppedMotion], a drag after it scrolls on: Android zooms there, but fast scrolling is made of just these two.
+ * Tells what [secondDown] becomes, after the touch that began with [firstDown] and ended at [lift]: near it and not too
+ * soon it makes a double tap, as Android's GestureDetector has it. If the first one [stoppedMotion], a drag after it
+ * scrolls on: Android zooms there, but fast scrolling is made of just these two.
  */
 internal suspend fun AwaitPointerEventScope.awaitSecondTouch(
     firstDown: PointerInputChange, lift: PointerEvent, secondDown: PointerInputChange, stoppedMotion: Boolean,
     timeout: Long, touchSlop: Float, doubleTapSlop: Float, minTime: Long,
 ): SecondTouch = when {
-    !secondDown.isSecondTap(firstDown, lift, doubleTapSlop, minTime) -> SecondTouch.Unrelated
+    (secondDown.position - firstDown.position).getDistance() >= doubleTapSlop -> SecondTouch.Unrelated
+    secondDown.uptimeMillis - lift.changes[0].uptimeMillis < minTime -> SecondTouch.Bounce
     waitForCleanUp(secondDown.id, timeout, touchSlop) != null -> SecondTouch.DoubleTap
     isTouchOver -> SecondTouch.Taken
     stoppedMotion -> SecondTouch.Drag
     else -> SecondTouch.DoubleTapDrag
 }
-
-/**
- * Whether this touch makes a double tap of the one that began with [firstDown] and ended at [lift], as Android's
- * GestureDetector has it: near it ([slop]), and not so soon that it is the same touch bouncing.
- */
-private fun PointerInputChange.isSecondTap(
-    firstDown: PointerInputChange, lift: PointerEvent, slop: Float, minTime: Long
-): Boolean = uptimeMillis - lift.changes[0].uptimeMillis >= minTime &&
-        (position - firstDown.position).getDistance() < slop
 
 /**
  * How much the fingers scale by. Nearer than [nearSpan], two contacts can be one thumb laid flat, and the little they

@@ -25,6 +25,9 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
     private var held = emptyList<Offset>()
 
     fun down(vararg at: Pair<Int, Int>) = at.fold(held) { all, p -> (all + p.offset).also { send(it) } }
+
+    /** Down again sooner than a finger can tap twice. */
+    fun bounce(at: Pair<Int, Int>) = send(held + at.offset, after = 20)
     fun move(vararg to: Pair<Int, Int>) = send(to.map { it.offset })
     fun up() = send(held, pressed = false)
 
@@ -34,12 +37,12 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
 
     private val Pair<Int, Int>.offset get() = Offset(first.toFloat(), second.toFloat())
 
-    private fun send(at: List<Offset>, pressed: Boolean = true, consumed: Boolean = false) {
-        now += 50
+    private fun send(at: List<Offset>, pressed: Boolean = true, consumed: Boolean = false, after: Long = 50) {
+        now += after
         events += PointerEvent(at.mapIndexed { i, place ->
             val before = held.getOrNull(i)
             PointerInputChange(
-                PointerId(i.toLong()), now, place, pressed, now - 50, before ?: place, before != null, consumed,
+                PointerId(i.toLong()), now, place, pressed, now - after, before ?: place, before != null, consumed,
             )
         })
         held = if (pressed) at else emptyList()
@@ -50,8 +53,9 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
         var stoppedMotion = isMoving
         val read = mutableListOf<String>()
         val reading: suspend PointerInputScope.() -> Unit = {
-            awaitEachTouch { firstDown, isDrag ->
-                val lift = if (isDrag) null else waitForCleanUp(firstDown.id, 300, SLOP)
+            awaitEachTouch { first ->
+                val firstDown = first.down
+                val lift = if (first.isDrag) null else waitForCleanUp(firstDown.id, 300, SLOP)
                 if (lift == null) {
                     read += if (isTouchOver) "nothing" else "drag"
                     return@awaitEachTouch null
@@ -61,11 +65,13 @@ private class Fingers : PointerInputScope, AwaitPointerEventScope {
                     read += "tap"
                     return@awaitEachTouch null
                 }
-                val kind = awaitSecondTouch(firstDown, lift, second, stoppedMotion, 300, SLOP, 100f, 40)
+                val afterStop = first.stoppedMotion || stoppedMotion
+                val kind = awaitSecondTouch(firstDown, lift, second, afterStop, 300, SLOP, 100f, 40)
                 stoppedMotion = false
                 read += when (kind) {
-                    SecondTouch.Unrelated, SecondTouch.Drag ->
-                        return@awaitEachTouch FirstTouch(second, isDrag = kind == SecondTouch.Drag)
+                    SecondTouch.Unrelated -> return@awaitEachTouch FirstTouch(second)
+                    SecondTouch.Bounce -> return@awaitEachTouch FirstTouch(second, stoppedMotion = afterStop)
+                    SecondTouch.Drag -> return@awaitEachTouch FirstTouch(second, isDrag = true)
                     SecondTouch.DoubleTap -> "double tap"
                     SecondTouch.DoubleTapDrag -> "double tap and drag"
                     SecondTouch.Taken -> "nothing"
@@ -163,6 +169,20 @@ class TouchTest {
             pause()
         }
         assertEquals(listOf("double tap"), twice.read(isMoving = true))
+    }
+
+    @Test
+    fun `a stop that bounces is still a stop for the swipe after it`() {
+        val fingers = fingers {
+            down(200 to 700)
+            up()
+            bounce(200 to 700)
+            up()
+            down(200 to 700)
+            move(200 to 600)
+            up()
+        }
+        assertEquals(listOf("drag"), fingers.read(isMoving = true))
     }
 
     @Test
