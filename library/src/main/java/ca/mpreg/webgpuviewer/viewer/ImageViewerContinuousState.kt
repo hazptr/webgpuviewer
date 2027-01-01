@@ -19,6 +19,7 @@ import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_PAG
 import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState.Companion.MAX_VISIBLE_PAGES
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.round
 
@@ -788,8 +789,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
     private fun composeLeft(anchorX: Float, scale: Float, screenW: Float) =
         round(anchorX - scale * screenW / 2f)
 
+    /** The offset is rounded, not the sum: a page half a pixel off would move by 2, then 0, as the anchor steps by 1. */
     private fun composeTop(anchorY: Float, scale: Float, docTop: Float) =
-        round(anchorY + scale * docTop)
+        anchorY + ceil(scale * docTop - 0.5f)
 
     /**
      * [page]'s slot top in document space, walked off [anchorDocY] as [captureLocked] does.
@@ -871,22 +873,22 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                             val docCenterY = vp.docTop + 0.5f * vp.contentHeight + shiftY +
                                     pageScale * sideScale * image.offsetY
                             // A composed page lands where the window draws it - see [composeLeft].
-                            val compose = page is ImagePage.Compose
-                            val targetX = if (compose) {
+                            val origin = image.pageOrigin.takeIf { page is ImagePage.Compose }
+                            val targetX = if (origin != null) {
                                 composeLeft(
                                     anchorX,
                                     s.scale,
                                     dstW
-                                ) + 0.5f * imageScale * image.width
+                                ) + imageScale * (origin.x + 0.5f * image.width)
                             } else {
                                 anchorX + s.scale * docCenterX
                             }
-                            val targetY = if (compose) {
+                            val targetY = if (origin != null) {
                                 composeTop(
                                     anchorY,
                                     s.scale,
                                     vp.docTop
-                                ) + 0.5f * imageScale * image.height
+                                ) + imageScale * (origin.y + 0.5f * image.height)
                             } else {
                                 anchorY + s.scale * docCenterY
                             }
