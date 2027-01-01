@@ -45,6 +45,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
@@ -314,9 +315,14 @@ fun ImageViewerContinuous(
                                     val pan = event.calculatePan()
                                     totalDeltaY += pan.y
 
-                                    if (totalDeltaY != 0f) {
-                                        val newScale =
+                                    if (pan.y != 0f) {
+                                        var newScale =
                                             originalScale * 10f.pow(2 * totalDeltaY / state.height)
+                                        // Nor does its way go further, so that it grows as soon as the finger turns.
+                                        if (newScale < state.minScale) {
+                                            newScale = state.minScale
+                                            totalDeltaY = log10(newScale / originalScale) * state.height / 2
+                                        }
                                         val diff = 1f / newScale - 1f / originalScale
                                         state.scale = newScale
                                         state.offsetX = originalOffsetX + px * diff
@@ -390,6 +396,8 @@ fun ImageViewerContinuous(
                     val pinch = PinchZoom(view.context, touchSlop)
                     var single = true
                     var trackingMidpoint = false
+                    // The pinch has come to the smallest size, where its fingers may still move and tremble.
+                    var isHeldAtMin = false
                     var zoomOriginX = 0f
                     var zoomOriginY = 0f
                     var lastMoveTime = firstDown.uptimeMillis
@@ -446,7 +454,10 @@ fun ImageViewerContinuous(
                                         velocityTracker.resetTracking()
                                         val centroid =
                                             event.calculateCentroid(useCurrent = true)
-                                        val newScale = state.scale * zoom
+                                        // Past the largest it springs back, but the smallest is the end: the
+                                        // pages far smaller yet are more than can be measured.
+                                        val newScale = max(state.scale * zoom, state.minScale)
+                                        isHeldAtMin = newScale < state.minScale * 1.05f
                                         val diff = 1f / newScale - 1f / state.scale
                                         val cx = centroid.x / state.width - 0.5f
                                         val cy = centroid.y / state.height
@@ -489,7 +500,7 @@ fun ImageViewerContinuous(
                     if (!snapScaleIntoBounds(zoomOriginX, zoomOriginY)) {
                         val velocity = velocityTracker.calculateVelocity()
                         // Held still before lifting: no fling, however fast it got there.
-                        if (!canceled && (lastEventTime - lastMoveTime) < 100 &&
+                        if (!canceled && !isHeldAtMin && (lastEventTime - lastMoveTime) < 100 &&
                             (abs(velocity.y) > minFlingVelocity || abs(velocity.x) > minFlingVelocity)
                         ) {
                             // Timed from the lift, as RecyclerView's is: a decay timed from its own

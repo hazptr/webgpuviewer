@@ -94,6 +94,14 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
      */
     @Volatile
     var isScaleAnimating: Boolean = false
+        set(value) {
+            if (field && !value) hasZoomed = true
+            field = value
+        }
+
+    /** A zoom ended, and [onViewport] has still to tell what it left on screen. */
+    @Volatile
+    private var hasZoomed = false
 
     /**
      * True while a plain (non-zoom) fling is scrolling - also set for [animateScroll], a tap
@@ -103,6 +111,17 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
      */
     @Volatile
     var isFlinging: Boolean = false
+        set(value) {
+            if (value) pagesAboveMiddle = 0
+            field = value
+        }
+
+    @Volatile
+    override var isPanning: Boolean = false
+        set(value) {
+            if (value && !field) pagesAboveMiddle = 0
+            field = value
+        }
 
     /** Set while [restorePosition] walks pages, so its intermediate steps don't reach the app. */
     @Volatile
@@ -141,6 +160,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
      * reserved and drawn at its native size - see the matching pageScale in [renderSnapshot].
      */
     fun getPageHeight(page: ImagePage): Float {
+        // Not measured yet, but it will be the viewport's: a zoom out gets to many at once.
+        if (page is ImagePage.Compose && page.size == ComposePageSize.Auto && page.height <= 0) return height.toFloat()
         if (page !is ImagePage.ImageSingle) return page.height.toFloat()
         val crop = cropOf(page)
         val pageWidth = crop?.width() ?: page.width
@@ -217,6 +238,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
      * last page reads through exactly when its bottom comes on screen. Reported every frame while
      * [isFlinging] or [isPanning] - real scroll, not merely something else invalidating a frame -
      * not on a change alone: an edge that loses a race is lost for good, so diff it yourself.
+     * Also when a zoom has come to rest, until what it shows is loaded.
      * Observation only - it never moves the scroll.
      */
     var onViewport: ((readThrough: ImagePage?) -> Unit)? = null
@@ -257,7 +279,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             getPage(0) ?: return
             slideOffset = 0f
 
-            scrollYInternal += deltaPixels.toDouble()
+            val growth = growthAboveMiddle()
+            if (pagesAboveMiddle > 0) currentPageHeight = getPage(0)?.let(::getPageSlotHeight)
+            scrollYInternal += deltaPixels + growth
 
             // Backwards, above the current page top.
             var guard = 0
@@ -272,8 +296,9 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                 anchorDocYInternal -= newHeight.toDouble()
                 currentPageHeight = newHeight
                 // Nothing to hold a position inside, so rest at its top - left above it, the
-                // next scroll reads it as another step back.
-                if (newHeight <= 0f) {
+                // next scroll reads it as another step back. A zoom goes on past it: it knows
+                // where it is to end.
+                if (newHeight <= 0f && !isScaleAnimating) {
                     scrollYInternal = 0.0
                     break
                 }
@@ -302,7 +327,48 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             clampToDocumentEnd()
             if (!scrollYInternal.isSane()) scrollYInternal = 0.0
             if (!anchorDocYInternal.isSane()) anchorDocYInternal = 0.0
+            if (isScaleAnimating || pagesAboveMiddle > 0) measureAboveMiddle()
         }
+    }
+
+    /**
+     * Slot heights from page 0 to the one in the middle of the viewport, as last measured: from a zoom out until
+     * the next scroll begins, which reads on from the top.
+     */
+    private val heightsAboveMiddle = FloatArray(MAX_VISIBLE_PAGES + 1)
+    private var pagesAboveMiddle = 0
+
+    /** The last of them is a page still to come, so nothing in it can be held: it keeps its top. */
+    private var isMiddleBlank = false
+
+    private fun measureAboveMiddle() {
+        pagesAboveMiddle = 0
+        if (scale >= homeScale || atHomeScale) return
+        var top = -scrollYInternal
+        while (top < bandHeight / 2 && pagesAboveMiddle <= MAX_VISIBLE_PAGES) {
+            val page = getPage(pagesAboveMiddle) ?: return
+            val height = getPageSlotHeight(page)
+            heightsAboveMiddle[pagesAboveMiddle++] = height
+            top += height
+            isMiddleBlank = page.isPlaceholder
+        }
+    }
+
+    /**
+     * How much the pages above the middle of the viewport have grown since then. Zoomed out there are many, and their
+     * decodes would push what is in the middle away, which was zoomed out from and is zoomed into again.
+     */
+    private fun growthAboveMiddle(): Double {
+        var top = -scrollYInternal
+        var growth = 0.0
+        for (i in 0 until if (isMiddleBlank) pagesAboveMiddle - 1 else pagesAboveMiddle) {
+            val before = heightsAboveMiddle[i]
+            val now = getPageSlotHeight(getPage(i) ?: break)
+            val shareAbove = if (before > 0f) ((bandHeight / 2 - top) / before).coerceIn(0.0, 1.0) else 1.0
+            growth += (now - before) * shareAbove
+            top += before
+        }
+        return growth
     }
 
     private val safeScale: Float get() = if (scale.isSane() && scale > 0f) scale else 1f
@@ -312,8 +378,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
 
     /**
      * Furthest [scrollY] may go: the last page's bottom stops at the viewport's, or - zoomed
-     * out past what [MAX_VISIBLE_PAGES] can measure - the last drawn page's does. Null when
-     * there is provably content enough below.
+     * out past what [MAX_VISIBLE_PAGES] can measure - the document's last ones are all drawn. Null
+     * when there is content below, for all that is known.
      * Negative when the end falls above page 0's top - see [clampToDocumentEnd].
      *
      * Measured to the last page's content: past the end there is nothing for its [pageGap] to
@@ -331,10 +397,10 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             slotTop += contentHeight + pageGapPx
         }
 
-        // Zoomed out past what [MAX_VISIBLE_PAGES] can measure. Bound by the last page it
-        // reaches, not "no bound": past that is only blank, and unbounded scrolls off and snaps
-        // back once the end comes into range.
-        return max(0.0, slotTop - pageGapPx) - bottomEdge
+        // Zoomed out past what [MAX_VISIBLE_PAGES] can measure, so these don't fill the viewport. Only the
+        // document's last ones are a bound: stepping back from any others finds none that do either, and
+        // would go on to the document's top.
+        return if (getPage(MAX_VISIBLE_PAGES + 1) == null) max(0.0, slotTop - pageGapPx - bottomEdge) else null
     }
 
     /**
@@ -367,7 +433,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
                 return
             }
             // The same document position, measured off the page now at 0.
-            scrollYInternal = max + newHeight.toDouble()
+            scrollYInternal = max(0.0, max + newHeight)
         }
     }
 
@@ -399,6 +465,8 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
             scrollYInternal = 0.0
             // A different page now: its height is the baseline, not the one left behind.
             currentPageHeight = null
+            pagesAboveMiddle = 0
+            hasZoomed = false
             pendingRestore = null
         }
     }
@@ -448,6 +516,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         isRestoring = true
         try {
             scale = pos.scale.fastCoerceIn(minScale, maxScale)
+            pagesAboveMiddle = 0
             val targetDocY = resolveDocumentYForRestoreLocked(pos)
             scrollBy((targetDocY - (anchorDocYInternal + scrollYInternal)).toFloat())
             val maxOffsetX = max(0f, (scale - 1f) / (2f * scale))
@@ -623,19 +692,24 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
     override fun captureRenderState(): Any {
         val snapshot = captureLocked()
 
-        if (isFlinging || isPanning) onViewport?.runCatching { invoke(snapshot.readThrough) }
+        val isZoomOver = hasZoomed && !isScaleAnimating
+        if (isFlinging || isPanning || isZoomOver) {
+            if (isZoomOver && heldPages.none { it.isPlaceholder }) hasZoomed = false
+            onViewport?.runCatching { invoke(snapshot.readThrough) }
+        }
         return snapshot
     }
 
     private fun captureLocked(): ContinuousRenderSnapshot = synchronized(scrollLock) {
         val screenH = height.toFloat()
 
-        val page0 = getPage(0)
-
         pendingRestore?.let { pending ->
             if (getPage(0) != null) applyRestoreLocked(pending)
         }
 
+        if (pagesAboveMiddle > 0) scrollBy(0f)
+
+        val page0 = getPage(0)
         if (page0 != null) {
             val pageHeight = getPageSlotHeight(page0)
             // A decode correcting a placeholder's height holds the same fraction of the page.

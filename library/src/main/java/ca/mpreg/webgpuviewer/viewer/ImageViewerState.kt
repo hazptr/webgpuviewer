@@ -183,7 +183,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     /** A drag is panning, until released; not the fling after it. Set by the gesture handling. */
     @Volatile
-    var isPanning: Boolean = false
+    open var isPanning: Boolean = false
 
     /** When true, images will be positioned/scaled to avoid the display cutout. */
     var avoidCutout: Boolean by mutableStateOf(false)
