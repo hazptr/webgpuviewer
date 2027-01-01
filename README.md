@@ -87,7 +87,7 @@ needed.
 | `imageLut`, `filters` | A 3D LUT over page pixels; post-processing over the frame. |
 | `enableTiles` | Off draws through the fast path alone: no tiles or filters. |
 | `holdUntilFinal` | Show a still view only once all its tiles are made. |
-| `onTap`, `onLongTap`, `onRenderUnavailable` | Callbacks. |
+| `onTap`, `onLongTap`, `onPagePresented`, `onRenderUnavailable` | Callbacks. |
 
 ### Filters and samplers
 
