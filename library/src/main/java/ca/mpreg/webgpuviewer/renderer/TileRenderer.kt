@@ -168,7 +168,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         private const val TILES_PER_BATCH_FALLBACK = 1
         private const val MAX_TILES_PER_BATCH = 8
 
-        /** Longest a batch waits for a frame to run behind while [moving]: two at 60 Hz. */
+        /** Longest a batch waits for a frame to run behind while [behindFrames]: two at 60 Hz. */
         private val MOVING_FRAME_WAIT = 33.milliseconds
 
         /** Image filter blocks one step makes before [blockCostNs] is known. */
@@ -460,15 +460,18 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     @Volatile
     var batchTargetNs = 0.5e9 / 60
 
-    /**
-     * Whether the view moves, so a late frame shows: the worker then cuts half a [batchTargetNs] per frame,
-     * right behind it, instead of batches back to back. Any thread.
-     */
+    /** Whether the view moves, so a late frame shows. Any thread. */
     @Volatile
     internal var moving = false
 
+    /**
+     * Whether the worker cuts half a [batchTargetNs] per frame, right behind it, instead of batches back to back:
+     * while [moving], but not with filters, as a page without its tiles is then missing them.
+     */
+    private val behindFrames: Boolean get() = moving && imageFilters.isEmpty() && tileFilters.isEmpty()
+
     /** What the worker holds a batch to right now. Sizes are still picked by the full [batchTargetNs]. */
-    private val batchBudgetNs: Double get() = if (moving) batchTargetNs / 2 else batchTargetNs
+    private val batchBudgetNs: Double get() = if (behindFrames) batchTargetNs / 2 else batchTargetNs
 
     /** Signalled as each frame ends, for the worker to run behind. */
     private val frameEnded = Channel<Unit>(Channel.CONFLATED)
@@ -2457,7 +2460,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         workerScope.launch {
             try {
                 while (true) {
-                    if (moving) {
+                    if (behindFrames) {
                         // A finger held still draws no frames, hence the timeout. Ahead of the wait for
                         // the queue, or the first tile's time would include that frame's.
                         frameEnded.tryReceive()
